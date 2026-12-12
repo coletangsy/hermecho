@@ -2,10 +2,12 @@
 This module contains functions for video and audio processing.
 """
 import json
+import math
 import os
 import shutil
 import subprocess
 import threading
+from pathlib import Path
 from typing import List, Optional
 
 from tqdm import tqdm
@@ -81,16 +83,43 @@ def _build_subtitles_filter(
     return f"subtitles=filename='{escaped_srt_path}'{fonts_dir_option}:force_style='{escaped_style_options}'"
 
 
+def _probe_duration(path: str | Path) -> float:
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+        check=True, capture_output=True, text=True,
+    )
+    return float(result.stdout.strip())
+
+
+def _ffprobe_duration(path: Path) -> float:
+    """Require positive, finite timing for transcription ranges."""
+    duration = _probe_duration(path)
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError(f"Invalid media duration: {path}")
+    return duration
+
+
+def extract_audio_window(
+    source: Path, destination: Path, start: float = 0, duration: float | None = None
+) -> None:
+    """Produce mono 16 kHz MP3 for a transcription request or review clip."""
+    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    if start:
+        command.extend(["-ss", str(start)])
+    command.extend(["-i", str(source), "-map", "0:a:0", "-vn"])
+    if duration is not None:
+        command.extend(["-t", str(duration)])
+    command.extend(["-ac", "1", "-ar", "16000", "-codec:a", "libmp3lame",
+                    "-b:a", "64k", str(destination)])
+    subprocess.run(command, check=True, capture_output=True, text=True)
+    if not destination.is_file() or destination.stat().st_size == 0:
+        raise RuntimeError(f"Audio extraction produced no data: {destination}")
+
+
 def _video_duration_seconds(video_path: str) -> Optional[float]:
-    cmd = [
-        "ffprobe", "-v", "error",
-        "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1",
-        video_path,
-    ]
     try:
-        out = subprocess.run(cmd, check=True, capture_output=True, text=True)
-        return float(out.stdout.strip())
+        return _probe_duration(video_path)
     except (FileNotFoundError, subprocess.CalledProcessError, ValueError):
         return None
 

@@ -1,10 +1,4 @@
-"""Resumable, word-timestamped OpenRouter transcription.
-
-The production transcription path deliberately keeps the remote backend in a
-small, dependency-free module.  The evaluator owns the common ffmpeg,
-ffprobe, normalisation, and atomic JSON helpers; they are imported lazily here
-because the evaluator imports :mod:`hermecho.transcription`.
-"""
+"""Resumable, word-timestamped OpenRouter transcription."""
 from __future__ import annotations
 
 import base64
@@ -27,6 +21,7 @@ from .checkpoints import (
     fingerprint_file,
 )
 from .progress import emit_progress
+from .video_processing import _ffprobe_duration, extract_audio_window as _extract_audio
 
 TRANSCRIPTION_URL = "https://openrouter.ai/api/v1/audio/transcriptions"
 DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL = "microsoft/mai-transcribe-2"
@@ -59,37 +54,43 @@ class OpenRouterWordTimestampError(RuntimeError):
         self.diagnostics = list(diagnostics or [])
 
 
-def _extract_audio(
-    source: Path,
-    destination: Path,
-    start: float = 0,
-    duration: float | None = None,
-) -> None:
-    """Lazily reuse the evaluator's deterministic MP3 extraction helper."""
-    from .openrouter_asr_evaluation import _extract_audio as evaluator_extract_audio
-
-    evaluator_extract_audio(source, destination, start, duration)
-
-
-def _ffprobe_duration(path: Path) -> float:
-    """Lazily reuse the evaluator's positive finite duration check."""
-    from .openrouter_asr_evaluation import _ffprobe_duration as evaluator_ffprobe_duration
-
-    return evaluator_ffprobe_duration(path)
+def _write_json(path: Path, value: Any) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(path)
 
 
 def _normalise_words(response: dict[str, Any], duration: float) -> list[dict[str, Any]]:
-    """Lazily reuse the evaluator's word timestamp normalisation."""
-    from .openrouter_asr_evaluation import _normalise_words as evaluator_normalise_words
-
-    return evaluator_normalise_words(response, duration)
-
-
-def _write_json(path: Path, value: Any) -> None:
-    """Lazily reuse the evaluator's atomic JSON writer."""
-    from .openrouter_asr_evaluation import _write_json as evaluator_write_json
-
-    evaluator_write_json(path, value)
+    raw_words = response.get("words")
+    if raw_words is None and isinstance(response.get("segments"), list):
+        raw_words = []
+        for segment in response["segments"]:
+            if not isinstance(segment, dict) or not isinstance(segment.get("words"), list):
+                raise ValueError("Response contains a segment without word-level timestamps")
+            raw_words.extend(segment["words"])
+    if not isinstance(raw_words, list) or not raw_words:
+        raise ValueError("Response has no word-level timestamps")
+    words = []
+    previous_end = 0.0
+    for index, raw in enumerate(raw_words):
+        if not isinstance(raw, dict) or not isinstance(raw.get("word"), str) or not raw["word"].strip():
+            raise ValueError("Response contains a malformed word")
+        try:
+            if isinstance(raw["start"], bool) or isinstance(raw["end"], bool):
+                raise ValueError("Boolean timestamps are not numeric evidence")
+            start, end = float(raw["start"]), float(raw["end"])
+        except (KeyError, TypeError, ValueError, OverflowError) as error:
+            raise ValueError("Response contains a word without numeric timestamps") from error
+        if (not math.isfinite(start) or not math.isfinite(end) or start < 0
+                or start > end or end > duration + 2 or start < previous_end):
+            raise ValueError(
+                "Response contains invalid or unordered word timestamps "
+                f"at word {index}: start={start:g}, end={end:g}, "
+                f"previous_end={previous_end:g}, duration={duration:g}"
+            )
+        words.append({"word": raw["word"], "start": start, "end": end})
+        previous_end = end
+    return words
 
 
 def _audio_fingerprint(path: Path) -> str:
