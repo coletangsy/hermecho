@@ -36,6 +36,7 @@ from .transcription import (
     validate_mlx_backend,
 )
 from .translation import (
+    _translation_id,
     translate_segments,
     track_translation_requests,
     translation_prompt_fingerprint,
@@ -262,228 +263,78 @@ def _process_video(config: PipelineConfig) -> None:
             transcription_segments,
         )
 
-        transcript_segments = []
-        source_sentences = []
-        source_timing_diagnostics = []
-        locked_terms = {}
-        reference_material = None
         if config.transcribe_only:
-            transcript_segments = split_long_segments(transcription_segments)
-            transcript_segments = [
-                segment
-                for segment in transcript_segments
+            transcript = [
+                segment for segment in split_long_segments(transcription_segments)
                 if segment.get("text", "").strip() != "[no speech]"
             ]
-            _print_segments("Transcription after Splitting", transcript_segments)
-        else:
-            reference_material = load_reference_material(config.reference_file)
-            locked_terms = load_locked_terms(config.locked_terms_file)
-            if locked_terms is None:
-                emit_progress(
-                    "translation_gate",
-                    "error",
-                    "Locked Terms configuration is invalid",
-                )
-                return
-            source_timing_diagnostics = diagnose_source_word_timing(
-                transcription_segments
-            )
-            try:
-                deterministic_source_sentences = build_source_sentences(
-                    transcription_segments
-                )
-            except SentenceFirstError as error:
-                print(f"Sentence-first delivery blocked: {error}")
-                emit_progress("subtitle_delivery", "error", str(error))
-                return
-            source_grouping_fingerprint = fingerprint_data(
-                {
-                    "transcription": transcription_fingerprint,
-                    "grouping_rules": GROUPING_POLICY,
-                }
-            )
-            source_sentences = (
-                None
-                if config.force
-                else checkpoint_store.load_source_sentences(source_grouping_fingerprint)
-            )
-            if source_sentences is None:
-                source_sentences = deterministic_source_sentences
-                try:
-                    checkpoint_store.save_source_sentences(source_grouping_fingerprint, source_sentences)
-                except ValueError as error:
-                    print(f"Warning: Source Sentence checkpoint skipped: {error}")
-            else:
-                print("Reusing completed Source Sentence grouping checkpoint.")
-            _print_segments("Source Sentences", source_sentences)
-
-        os.makedirs(output_dir, exist_ok=True)
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid4().hex[:12]
-
-        if config.transcribe_only:
+            _print_segments("Transcription after Splitting", transcript)
+            base = _output_base(output_dir, video_name)
             next_stage("Writing Transcript SRT")
-            srt_path = os.path.join(output_dir, f"{video_name}_{timestamp}_transcript.srt")
-            emit_progress("source_srt_write", "running", "Writing transcript SRT")
-            generate_srt(transcript_segments, srt_path)
-            emit_progress(
-                "source_srt_write",
-                "complete",
-                "Transcript SRT written",
-                detail=srt_path,
-                pct=100,
-            )
+            _write_srt(transcript, base + "_transcript.srt", "source_srt_write", "transcript")
             print("Transcribe-only mode: done (no translation or burn-in).")
             emit_progress("completion", "complete", "Hermecho pipeline completed", pct=100)
             return
 
+        reference = load_reference_material(config.reference_file)
+        locked_terms = load_locked_terms(config.locked_terms_file)
+        if locked_terms is None:
+            emit_progress("translation_gate", "error", "Locked Terms configuration is invalid")
+            return
+
+        timing_diagnostics = diagnose_source_word_timing(transcription_segments)
+        try:
+            source = _group_sentences(
+                transcription_segments, transcription_fingerprint, checkpoint_store, config.force
+            )
+        except SentenceFirstError as error:
+            print(f"Sentence-first delivery blocked: {error}")
+            emit_progress("subtitle_delivery", "error", str(error))
+            return
+        _print_segments("Source Sentences", source)
+
+        base = _output_base(output_dir, video_name)
         is_portrait = is_portrait_video(video_path)
-
         if config.save_source_transcript:
-            source_srt = os.path.join(
-                output_dir,
-                f"{video_name}_{timestamp}_transcript_source.srt",
-            )
-            emit_progress("source_srt_write", "running", "Writing source transcript SRT")
-            generate_srt(source_sentences, source_srt)
-            emit_progress(
-                "source_srt_write",
-                "complete",
-                "Source transcript SRT written",
-                detail=source_srt,
-                pct=100,
-            )
+            _write_srt(source, base + "_transcript_source.srt", "source_srt_write", "source transcript")
 
-        next_stage(f"Translating to {config.target_language}")
-        emit_progress(
-            "translation",
-            "running",
-            f"Translating to {config.target_language}",
-        )
-        translation_fingerprint = fingerprint_data(
-            {
-                "locked_terms": locked_terms,
-                "model": config.translation_model,
-                "prompt": translation_prompt_fingerprint(),
-                "reference": reference_material or "",
-                "source": fingerprint_data(source_sentences),
-                "target_language": config.target_language,
-                # Preserve matching checkpoints created before legacy delivery retired.
-                "subtitle_delivery": "sentence-first",
-            }
-        )
-        checkpoint_store.discard_stale_translation(translation_fingerprint)
-
-        def load_accepted_chunk(
-            chunk_index: int, chunk: list[dict[str, Any]]
-        ) -> Optional[dict[str, str]]:
-            if config.force:
-                return None
-            expected_ids = [
-                str(segment.get("_translation_id", index))
-                for index, segment in enumerate(chunk)
-            ]
-            return checkpoint_store.load_accepted_translation_chunk(
-                translation_fingerprint,
-                chunk_index,
-                fingerprint_data(chunk),
-                expected_ids,
-            )
-
-        def save_accepted_chunk(
-            chunk_index: int,
-            chunk: list[dict[str, Any]],
-            translations: dict[str, str],
-        ) -> None:
-            checkpoint_store.save_accepted_translation_chunk(
-                translation_fingerprint,
-                chunk_index,
-                fingerprint_data(chunk),
-                translations,
-            )
-
-        translated_sentences = translate_segments(
-            source_sentences,
-            target_language=config.target_language,
-            translation_model=config.translation_model,
-            reference_material=reference_material,
-            locked_terms=locked_terms,
-            accepted_chunk_loader=load_accepted_chunk,
-            accepted_chunk_saver=save_accepted_chunk,
-            preserve_markers=True,
-        )
-
-        if translated_sentences is not None:
-            emit_progress(
-                "translation",
-                "complete",
-                "Translation completed",
-                current=len(translated_sentences),
-                total=len(source_sentences),
-                pct=100,
-            )
-            translation_label = f"Translation ({config.target_language})"
-            _print_segments(translation_label, translated_sentences)
-
-            profile = delivery_profile_for_orientation(is_portrait)
-            delivery_cues = preserve_source_translation(source_sentences, translated_sentences)
-            duration = _video_duration_seconds(video_path)
-            bundle_path = os.path.join(output_dir, f"{video_name}_{timestamp}_subtitle_bundle.json")
-            bundle = write_bundle(bundle_path, source_sentences, delivery_cues,
-                video_fingerprint=fingerprint_file(video_path), source_language=config.language,
-                target_language=config.target_language, profile=profile, duration=duration,
-                source_timing_diagnostics=source_timing_diagnostics)
-            report_path = os.path.join(output_dir, f"{video_name}_{timestamp}_delivery_gate.txt")
-            with open(report_path, "w", encoding="utf-8") as report_file:
-                report_file.write("Subtitle timing preserved; quality findings are warnings.\n")
-                report_file.write(json.dumps({"diagnostics": bundle["diagnostics"], "source_timing_diagnostics": bundle["source_timing_diagnostics"], "omitted": bundle["omitted"]}, ensure_ascii=False, indent=2))
-            emit_progress("delivery_gate", "complete", "Source subtitle timing preserved", detail=report_path)
-
-            next_stage("Writing Subtitle SRT")
-            srt_path = os.path.join(output_dir, f"{video_name}_{timestamp}_subtitles.srt")
-            emit_progress("translated_srt_write", "running", "Writing translated SRT")
-            generate_srt(delivery_cues, srt_path)
-            emit_progress(
-                "translated_srt_write",
-                "complete",
-                "Translated SRT written",
-                detail=srt_path,
-                pct=100,
-            )
-
-            if config.srt_only:
-                print("SRT-only mode: subtitle file written, skipping video burn-in.")
-                emit_progress("completion", "complete", "Hermecho pipeline completed", pct=100)
-            else:
-                next_stage("Burning Subtitles into Video")
-                output_video_path = os.path.join(
-                    output_dir,
-                    f"{video_name}_{timestamp}_translated.mp4",
-                )
-                render_srt_path = os.path.join(output_dir, f"{video_name}_{timestamp}_render.srt")
-                visible, _ = render_plan(delivery_cues, duration)
-                generate_srt(visible, render_srt_path)
-                burn_subtitles_into_video(
-                    video_path,
-                    os.path.abspath(render_srt_path),
-                    os.path.abspath(output_video_path),
-                    font_name=config.font_name,
-                    fonts_dir=config.fonts_dir,
-                    font_size=config.font_size,
-                    outline_width=config.outline_width,
-                    use_box_background=config.box_background,
-                    margin_v=config.margin_v,
-                    margin_h=config.margin_h,
-                    alignment=config.alignment,
-                )
-                emit_progress("completion", "complete", "Hermecho pipeline completed", pct=100)
-        else:
+        label = f"Translating to {config.target_language}"
+        next_stage(label)
+        emit_progress("translation", "running", label)
+        translated = _translate(config, checkpoint_store, source, reference, locked_terms)
+        if translated is None:
             print("Translation Gate blocked final SRT/video delivery.")
-            emit_progress(
-                "translation",
-                "error",
-                "Translation Gate blocked final SRT/video delivery",
-            )
+            emit_progress("translation", "error", "Translation Gate blocked final SRT/video delivery")
+            return
 
+        emit_progress(
+            "translation", "complete", "Translation completed",
+            current=len(translated), total=len(source), pct=100,
+        )
+        _print_segments(f"Translation ({config.target_language})", translated)
+        cues = preserve_source_translation(source, translated)
+        duration = _video_duration_seconds(video_path)
+        bundle = write_bundle(
+            base + "_subtitle_bundle.json", source, cues,
+            video_fingerprint=fingerprint_file(video_path), source_language=config.language,
+            target_language=config.target_language, profile=delivery_profile_for_orientation(is_portrait),
+            duration=duration, source_timing_diagnostics=timing_diagnostics,
+        )
+        report_path = base + "_delivery_gate.txt"
+        with open(report_path, "w", encoding="utf-8") as report:
+            report.write("Subtitle timing preserved; quality findings are warnings.\n")
+            findings = {key: bundle[key] for key in ("diagnostics", "source_timing_diagnostics", "omitted")}
+            json.dump(findings, report, ensure_ascii=False, indent=2)
+        emit_progress("delivery_gate", "complete", "Source subtitle timing preserved", detail=report_path)
+
+        next_stage("Writing Subtitle SRT")
+        _write_srt(cues, base + "_subtitles.srt", "translated_srt_write", "translated")
+        if config.srt_only:
+            print("SRT-only mode: subtitle file written, skipping video burn-in.")
+        else:
+            next_stage("Burning Subtitles into Video")
+            _burn_translation(config, video_path, base, cues, duration)
+        emit_progress("completion", "complete", "Hermecho pipeline completed", pct=100)
     finally:
         if os.path.exists(audio_path):
             os.remove(audio_path)
@@ -498,45 +349,119 @@ def _process_source_srt(config: PipelineConfig) -> None:
     locked = load_locked_terms(config.locked_terms_file)
     if locked is None:
         raise ValueError("Locked Terms configuration is invalid")
-    output_dir = os.path.join(config.output_dir, os.path.splitext(config.video_filename)[0])
+    video_name = os.path.splitext(config.video_filename)[0]
+    output_dir = os.path.join(config.output_dir, video_name)
     os.makedirs(output_dir, exist_ok=True)
     store = CheckpointStore(os.path.join(output_dir, ".hermecho-checkpoint.json"))
-    key = fingerprint_data({"source": source, "model": config.translation_model,
-        "target_language": config.target_language, "prompt": translation_prompt_fingerprint(),
-        "reference": reference, "locked_terms": locked})
-    store.discard_stale_translation(key)
-    def load_chunk(
-        index: int, chunk: list[dict[str, Any]]
-    ) -> Optional[dict[str, str]]:
-        if config.force:
-            return None
-        return store.load_accepted_translation_chunk(key, index, fingerprint_data(chunk),
-            [str(s.get("_translation_id", i)) for i, s in enumerate(chunk)])
-    def save_chunk(
-        index: int, chunk: list[dict[str, Any]], translations: dict[str, str]
-    ) -> None:
-        store.save_accepted_translation_chunk(key, index, fingerprint_data(chunk), translations)
-    translated = translate_segments(source, target_language=config.target_language,
-        translation_model=config.translation_model, reference_material=reference, locked_terms=locked,
-        accepted_chunk_loader=load_chunk, accepted_chunk_saver=save_chunk,
-        preserve_markers=True)
+    translated = _translate(config, store, source, reference, locked)
     if translated is None:
         raise ValueError("Translation Gate blocked final SRT/video delivery")
-    translated = preserve_source_translation(source, translated)
+    cues = preserve_source_translation(source, translated)
     video_path = os.path.abspath(os.path.join(config.input_dir, config.video_filename))
-    output_id = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid4().hex[:12]
-    base = os.path.join(output_dir, f"{os.path.splitext(config.video_filename)[0]}_{output_id}")
+    base = _output_base(output_dir, video_name)
     generate_srt(source, base + "_transcript_source.srt")
-    generate_srt(translated, base + "_subtitles.srt")
+    generate_srt(cues, base + "_subtitles.srt")
     duration = _video_duration_seconds(video_path)
-    write_bundle(base + "_subtitle_bundle.json", source, translated,
+    write_bundle(
+        base + "_subtitle_bundle.json", source, cues,
         video_fingerprint=fingerprint_file(video_path), source_language=config.language,
-        target_language=config.target_language, profile=delivery_profile_for_orientation(is_portrait_video(video_path)), duration=duration)
+        target_language=config.target_language, profile=delivery_profile_for_orientation(is_portrait_video(video_path)),
+        duration=duration,
+    )
     if not config.srt_only:
-        visible, _ = render_plan(translated, duration)
-        generate_srt(visible, base + "_render.srt")
-        burn_subtitles_into_video(video_path, base + "_render.srt", base + "_translated.mp4",
-            font_name=config.font_name, fonts_dir=config.fonts_dir, font_size=config.font_size,
-            outline_width=config.outline_width, use_box_background=config.box_background,
-            margin_v=config.margin_v, margin_h=config.margin_h, alignment=config.alignment)
+        _burn_translation(config, video_path, base, cues, duration)
     emit_progress("completion", "complete", "Hermecho pipeline completed", pct=100)
+
+
+def _group_sentences(
+    segments: list[dict], transcription_key: str, store: CheckpointStore, force: bool
+) -> list[dict]:
+    # Check the actual Source Words even when a saved grouping matches.
+    sentences = build_source_sentences(segments)
+    key = fingerprint_data({"transcription": transcription_key, "grouping_rules": GROUPING_POLICY})
+    if not force:
+        cached = store.load_source_sentences(key)
+        if cached is not None:
+            print("Reusing completed Source Sentence grouping checkpoint.")
+            return cached
+    try:
+        store.save_source_sentences(key, sentences)
+    except ValueError as error:
+        print(f"Warning: Source Sentence checkpoint skipped: {error}")
+    return sentences
+
+
+def _translate(
+    config: PipelineConfig,
+    store: CheckpointStore,
+    source: list[dict],
+    reference: Optional[str],
+    locked_terms: dict[str, str],
+) -> Optional[list[dict]]:
+    """Resume accepted chunks using the existing fingerprint for each input format."""
+    inputs: dict[str, Any] = {
+        "model": config.translation_model,
+        "target_language": config.target_language,
+        "prompt": translation_prompt_fingerprint(),
+        "locked_terms": locked_terms,
+    }
+    if config.source_srt:
+        inputs.update(source=source, reference=reference)
+    else:
+        inputs.update(
+            source=fingerprint_data(source), reference=reference or "", subtitle_delivery="sentence-first"
+        )
+    key = fingerprint_data(inputs)
+    store.discard_stale_translation(key)
+
+    def load_chunk(index: int, chunk: list[dict]) -> Optional[dict[str, str]]:
+        if config.force:
+            return None
+        ids = [_translation_id(segment, i) for i, segment in enumerate(chunk)]
+        return store.load_accepted_translation_chunk(key, index, fingerprint_data(chunk), ids)
+
+    def save_chunk(index: int, chunk: list[dict], translations: dict[str, str]) -> None:
+        store.save_accepted_translation_chunk(key, index, fingerprint_data(chunk), translations)
+
+    return translate_segments(
+        source,
+        target_language=config.target_language,
+        translation_model=config.translation_model,
+        reference_material=reference,
+        locked_terms=locked_terms,
+        accepted_chunk_loader=load_chunk,
+        accepted_chunk_saver=save_chunk,
+        preserve_markers=True,
+    )
+
+
+def _output_base(output_dir: str, video_name: str) -> str:
+    os.makedirs(output_dir, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return os.path.join(output_dir, f"{video_name}_{timestamp}_{uuid4().hex[:12]}")
+
+
+def _write_srt(segments: list[dict], path: str, stage: str, label: str) -> None:
+    emit_progress(stage, "running", f"Writing {label} SRT")
+    generate_srt(segments, path)
+    emit_progress(stage, "complete", f"{label.capitalize()} SRT written", detail=path, pct=100)
+
+
+def _burn_translation(
+    config: PipelineConfig, video_path: str, base: str, cues: list[dict], duration: Optional[float]
+) -> None:
+    visible, _ = render_plan(cues, duration)
+    generate_srt(visible, base + "_render.srt")
+    if not config.source_srt:
+        base = os.path.abspath(base)
+    burn_subtitles_into_video(
+        video_path, base + "_render.srt", base + "_translated.mp4",
+        font_name=config.font_name,
+        fonts_dir=config.fonts_dir,
+        font_size=config.font_size,
+        outline_width=config.outline_width,
+        use_box_background=config.box_background,
+        margin_v=config.margin_v,
+        margin_h=config.margin_h,
+        alignment=config.alignment,
+    )

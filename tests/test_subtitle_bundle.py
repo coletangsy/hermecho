@@ -72,6 +72,29 @@ def test_source_srt_pipeline_preserves_marker_timing_without_model_request(tmp_p
     assert [cue["_translation_id"] for cue in translate_chunk.call_args.args[0]] == ["0", "2"]
 
 
+def test_imported_srt_resumes_across_style_changes_and_honors_force(tmp_path):
+    (tmp_path / "clip.mp4").write_bytes(b"video")
+    source = tmp_path / "captions.srt"
+    source.write_text("1\n00:00:00,500 --> 00:00:01,200\nHello\n")
+    config = PipelineConfig(
+        "clip.mp4", input_dir=str(tmp_path), output_dir=str(tmp_path / "out"),
+        source_srt=str(source), reference_file="", srt_only=True,
+    )
+    with patch("hermecho.pipeline._video_duration_seconds", return_value=2), \
+         patch("hermecho.pipeline.is_portrait_video", return_value=False), \
+         patch("hermecho.translation._translate_chunk", return_value=({"translations": {"0": "你好"}}, None)) as request:
+        process_video(config)
+        config.font_size = 24
+        process_video(config)
+        request.assert_called_once()
+        config.force = True
+        process_video(config)
+        assert request.call_count == 2
+    subtitles = list((tmp_path / "out").rglob("*_subtitles.srt"))
+    assert len(subtitles) == 3
+    assert {path.read_text() for path in subtitles} == {"1\n00:00:00,500 --> 00:00:01,200\n你好\n\n"}
+
+
 def test_pipeline_preserves_all_source_pairs_without_nontranslation_requests(tmp_path):
     video = tmp_path / "clip.mp4"
     video.write_bytes(b"source")
