@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import threading
 from pathlib import Path
-from typing import List, Optional
+from typing import Iterable, Optional
 
 from tqdm import tqdm
 
@@ -37,12 +37,7 @@ def _ffmpeg_supports_subtitles_filter() -> bool:
         return False
 
     combined = f"{result.stdout}\n{result.stderr}"
-    for line in combined.splitlines():
-        # Example line:
-        # " ... subtitles        V->V       Render text subtitles onto input video..."
-        if " subtitles " in f" {line} ":
-            return True
-    return False
+    return any(" subtitles " in f" {line} " for line in combined.splitlines())
 
 
 def _build_subtitle_style_options(
@@ -54,19 +49,14 @@ def _build_subtitle_style_options(
     margin_h: int,
     alignment: int,
 ) -> str:
-    escaped_font_name = _escape_filter_value(font_name)
-    if use_box_background:
-        return (
-            f"FontName={escaped_font_name},FontSize={font_size},"
-            f"Outline=3,Shadow=0,BorderStyle=3,BackColour=&H80000000,"
-            f"MarginV={margin_v},MarginL={margin_h},MarginR={margin_h},"
-            f"Alignment={alignment}"
-        )
+    # BorderStyle=3 uses Outline as padding for the semi-transparent black box.
+    border = (
+        "Outline=3,Shadow=0,BorderStyle=3,BackColour=&H80000000"
+        if use_box_background else f"Outline={outline_width},Shadow=0,BorderStyle=1"
+    )
     return (
-        f"FontName={escaped_font_name},FontSize={font_size},"
-        f"Outline={outline_width},Shadow=0,BorderStyle=1,"
-        f"MarginV={margin_v},MarginL={margin_h},MarginR={margin_h},"
-        f"Alignment={alignment}"
+        f"FontName={_escape_filter_value(font_name)},FontSize={font_size},{border},"
+        f"MarginV={margin_v},MarginL={margin_h},MarginR={margin_h},Alignment={alignment}"
     )
 
 
@@ -167,53 +157,50 @@ def is_portrait_video(video_path: str) -> bool:
 
 
 def extract_audio(video_path: str) -> Optional[str]:
-    """
-    Extracts audio from a video file and saves it as an MP3 file.
-
-    Args:
-        video_path: The path to the video file.
-
-    Returns:
-        The path to the extracted audio file, or None if an error occurs.
-    """
+    """Extract the audio to a sibling MP3, returning None on failure."""
     print("Extracting audio from video...")
-    try:
-        if not os.path.exists(video_path):
-            print(f"Error: Video file not found at {video_path}")
-            return None
-
-        # Generate audio path based on video filename to allow concurrent processing
-        base_name = os.path.splitext(video_path)[0]
-        audio_path = f"{base_name}.mp3"
-
-        # Construct the ffmpeg command. -y overwrites the output file if it exists.
-        command = [
-            "ffmpeg",
-            "-i", video_path,
-            "-q:a", "0",
-            "-map", "a",
-            "-y",
-            audio_path
-        ]
-
-        try:
-            # Execute the command
-            subprocess.run(command, check=True,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        except FileNotFoundError:
-            print("Error: ffmpeg is not installed. Please install it to proceed.")
-            print("On macOS, you can use Homebrew: brew install ffmpeg")
-            return None
-        except subprocess.CalledProcessError as e:
-            # This prints the error from ffmpeg if it fails
-            print(
-                f"An error occurred while running ffmpeg: {e.stderr.decode()}")
-            return None
-        print(f"Audio extracted successfully to {audio_path}")
-        return audio_path
-    except (subprocess.CalledProcessError, FileNotFoundError) as e:
-        print(f"An error occurred during audio extraction: {e}")
+    if not os.path.exists(video_path):
+        print(f"Error: Video file not found at {video_path}")
         return None
+
+    audio_path = os.path.splitext(video_path)[0] + ".mp3"
+    command = ["ffmpeg", "-i", video_path, "-q:a", "0", "-map", "a", "-y", audio_path]
+    try:
+        subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    except FileNotFoundError:
+        print("Error: ffmpeg is not installed. Please install it to proceed.")
+        print("On macOS, you can use Homebrew: brew install ffmpeg")
+        return None
+    except subprocess.CalledProcessError as error:
+        print(f"An error occurred while running ffmpeg: {error.stderr.decode()}")
+        return None
+    print(f"Audio extracted successfully to {audio_path}")
+    return audio_path
+
+
+def _report_burn_progress(lines: Iterable[str], duration: Optional[float]) -> None:
+    """Report only advancing whole seconds from FFmpeg's progress stream."""
+    total = int(duration) if duration else None
+    last = 0
+    with tqdm(total=total, desc="Burning subtitles", unit="s", dynamic_ncols=True) as bar:
+        for line in lines:
+            if not line.startswith("out_time_us="):
+                continue
+            try:
+                current = int(line.removeprefix("out_time_us=")) // 1_000_000
+            except ValueError:
+                continue
+            if current <= last:
+                continue
+            bar.update(current - last)
+            last = current
+            elapsed = f"{current}/{total}" if total else str(current)
+            emit_progress(
+                "burn_in", "running", f"Burning subtitles {elapsed}s",
+                current=current,
+                total=total,
+                pct=min(100, int((current / total) * 100)) if total else None,
+            )
 
 
 def burn_subtitles_into_video(
@@ -228,7 +215,7 @@ def burn_subtitles_into_video(
     margin_v: int = 20,
     margin_h: int = 10,
     alignment: int = 2,
-):
+) -> None:
     """
     Burns subtitles from an SRT file into a video.
 
@@ -271,33 +258,14 @@ def burn_subtitles_into_video(
         )
         raise RuntimeError("ffmpeg subtitles filter is unavailable")
 
-    # Construct the subtitles filter with style options
-    # BorderStyle=3 is an opaque box. BorderStyle=1 is outline.
-    # BackColour=&H80000000 sets the background to semi-transparent black.
-    # In BorderStyle=3, 'Outline' controls the padding of the box.
-    style_options = _build_subtitle_style_options(
-        font_name=font_name,
-        font_size=font_size,
-        outline_width=outline_width,
-        use_box_background=use_box_background,
-        margin_v=margin_v,
-        margin_h=margin_h,
-        alignment=alignment,
-    )
-    subtitles_filter = _build_subtitles_filter(
-        srt_path=srt_path,
-        style_options=style_options,
-        fonts_dir=fonts_dir,
-    )
-
-    duration = _video_duration_seconds(video_path)
-
-    command = [
-        "ffmpeg",
-        "-i", video_path,
-        "-map", "0:v:0",
-        "-map", "0:a?",
-        "-vf", subtitles_filter,
+    command = ["ffmpeg", "-i", video_path, "-map", "0:v:0", "-map", "0:a?"]
+    # A valid delivery may contain only omitted cues. FFmpeg cannot parse an empty SRT.
+    if not (os.path.isfile(srt_path) and os.path.getsize(srt_path) == 0):
+        style = _build_subtitle_style_options(
+            font_name, font_size, outline_width, use_box_background, margin_v, margin_h, alignment
+        )
+        command.extend(["-vf", _build_subtitles_filter(srt_path, style, fonts_dir)])
+    command.extend([
         "-c:v", "libx264",  # H.264 codec for wide compatibility
         "-pix_fmt", "yuv420p",  # Pixel format for compatibility
         "-c:a", "aac",      # AAC audio codec for wide compatibility
@@ -305,13 +273,10 @@ def burn_subtitles_into_video(
         "-progress", "pipe:1",
         "-nostats",
         output_video_path,
-        "-y",  # Overwrite output file if it exists
-    ]
+        "-y",
+    ])
 
-    if os.path.isfile(srt_path) and os.path.getsize(srt_path) == 0:
-        filter_index = command.index("-vf")
-        del command[filter_index:filter_index + 2]
-
+    duration = _video_duration_seconds(video_path)
     try:
         process = subprocess.Popen(
             command,
@@ -321,48 +286,13 @@ def burn_subtitles_into_video(
             bufsize=1,
         )
 
-        stderr_lines: List[str] = []
-
-        def _drain_stderr() -> None:
-            if process.stderr:
-                for line in process.stderr:
-                    stderr_lines.append(line)
-
-        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        # Drain stderr concurrently so a full pipe cannot stall FFmpeg.
+        stderr_lines: list[str] = []
+        stderr_thread = threading.Thread(
+            target=stderr_lines.extend, args=(process.stderr or (),), daemon=True
+        )
         stderr_thread.start()
-
-        total_sec = int(duration) if duration else None
-        with tqdm(total=total_sec, desc="Burning subtitles", unit="s", dynamic_ncols=True) as pbar:
-            last_sec = 0
-            if process.stdout:
-                for line in process.stdout:
-                    if line.startswith("out_time_us="):
-                        try:
-                            us = int(line.split("=", 1)[1].strip())
-                            if us >= 0:
-                                current_sec = us // 1_000_000
-                                delta = current_sec - last_sec
-                                if delta > 0:
-                                    pbar.update(delta)
-                                    last_sec = current_sec
-                                    pct = None
-                                    if total_sec:
-                                        pct = min(100, int((current_sec / total_sec) * 100))
-                                    emit_progress(
-                                        "burn_in",
-                                        "running",
-                                        (
-                                            f"Burning subtitles {current_sec}/{total_sec}s"
-                                            if total_sec
-                                            else f"Burning subtitles {current_sec}s"
-                                        ),
-                                        current=current_sec,
-                                        total=total_sec,
-                                        pct=pct,
-                                    )
-                        except (ValueError, IndexError):
-                            pass
-
+        _report_burn_progress(process.stdout or (), duration)
         process.wait()
         stderr_thread.join(timeout=5.0)
 
@@ -378,15 +308,9 @@ def burn_subtitles_into_video(
                 detail=stderr_output,
             )
             raise RuntimeError("ffmpeg subtitle rendering failed: " + stderr_output[-2000:])
-        else:
-            print("Successfully burned subtitles into the video.")
-            emit_progress(
-                "burn_in",
-                "complete",
-                "Successfully burned subtitles into the video",
-                pct=100,
-            )
 
+        print("Successfully burned subtitles into the video.")
+        emit_progress("burn_in", "complete", "Successfully burned subtitles into the video", pct=100)
     except FileNotFoundError:
         print("Error: ffmpeg is not installed. Please install it to proceed.")
         print("On macOS, you can use Homebrew: brew install ffmpeg")
@@ -404,14 +328,9 @@ def burn_subtitles_into_video(
             "An unexpected error occurred during subtitle burning",
             detail=str(e),
         )
-
         raise
 
-def is_ffmpeg_installed() -> bool:
-    """
-    Checks if ffmpeg is installed and available in the system's PATH.
 
-    Returns:
-        True if ffmpeg is installed, False otherwise.
-    """
+def is_ffmpeg_installed() -> bool:
+    """Check whether FFmpeg is on PATH."""
     return shutil.which("ffmpeg") is not None
