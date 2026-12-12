@@ -594,6 +594,24 @@ class TestOpenRouterTranslation(unittest.TestCase):
         self.assertIn("rendered_lines", prompt)
         self.assertIn("Source Word", prompt)
 
+    def test_cached_chunk_must_still_pass_locked_terms_before_reuse(self) -> None:
+        source = [{"start": 0.0, "end": 1.0, "text": "트리플에스"}]
+        save_chunk = MagicMock()
+        with patch(
+            "hermecho.translation._translate_chunk",
+            return_value=({"translations": {"0": "tripleS"}}, None),
+        ) as translate:
+            result = translate_segments(
+                source, "zh-TW", "test", None,
+                locked_terms={"트리플에스": "tripleS"},
+                accepted_chunk_loader=lambda index, chunk: {"0": "錯誤名稱"},
+                accepted_chunk_saver=save_chunk,
+            )
+
+        self.assertEqual(result[0]["text"], "tripleS")
+        translate.assert_called_once()
+        save_chunk.assert_called_once_with(0, translate.call_args.args[0], {"0": "tripleS"})
+
     def test_translate_segments_saves_only_gate_accepted_chunks(self) -> None:
         segments = [{"start": 0.0, "end": 1.0, "text": "first"}]
         save_chunk = MagicMock()

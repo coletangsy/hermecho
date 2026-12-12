@@ -6,8 +6,8 @@ import os
 from typing import Any, Dict, List, Optional, Tuple
 
 
-class _LockedTermsJSONObject(dict):
-    """JSON object that retains duplicate source keys while loading terms."""
+class _JSONObject(dict):
+    """Retain duplicate keys so each caller can report its own validation errors."""
 
     def __init__(self, pairs: List[Tuple[str, Any]]) -> None:
         super().__init__()
@@ -52,16 +52,17 @@ def load_locked_terms(file_path: str) -> Optional[Dict[str, str]]:
 
     try:
         with open(file_path, "r", encoding="utf-8") as f:
-            locked_terms = json.load(f, object_pairs_hook=_LockedTermsJSONObject)
+            locked_terms = json.load(f, object_pairs_hook=_JSONObject)
     except (FileNotFoundError, IOError, UnicodeError, json.JSONDecodeError) as exc:
         print(f"Error: Could not read --locked-terms-file at {file_path}: {exc}")
         return None
 
-    if not isinstance(locked_terms, _LockedTermsJSONObject):
-        print(
-            f"Error: --locked-terms-file at {file_path} must be a JSON object "
-            "of non-empty string pairs."
-        )
+    invalid_mapping = (
+        f"Error: --locked-terms-file at {file_path} must be a JSON object "
+        "of non-empty string pairs."
+    )
+    if not isinstance(locked_terms, _JSONObject):
+        print(invalid_mapping)
         return None
     if locked_terms.duplicate_keys:
         duplicate_keys = ", ".join(sorted(locked_terms.duplicate_keys))
@@ -73,21 +74,12 @@ def load_locked_terms(file_path: str) -> Optional[Dict[str, str]]:
 
     normalized_terms: Dict[str, str] = {}
     for source, target in locked_terms.items():
-        if not isinstance(source, str) or not isinstance(target, str):
-            print(
-                f"Error: --locked-terms-file at {file_path} must be a JSON object "
-                "of non-empty string pairs."
-            )
+        if not all(isinstance(value, str) and value.strip() for value in (source, target)):
+            print(invalid_mapping)
             return None
 
         source = source.strip()
         target = target.strip()
-        if not source or not target:
-            print(
-                f"Error: --locked-terms-file at {file_path} must be a JSON object "
-                "of non-empty string pairs."
-            )
-            return None
         if source in normalized_terms:
             print(
                 f"Error: --locked-terms-file at {file_path} contains a source-key "
