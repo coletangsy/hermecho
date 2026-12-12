@@ -13,12 +13,13 @@
 - Local design notes and implementation plans may live under `docs/`, but `docs/` is ignored and not tracked in Git. Put durable setup, workflow, or operational guidance in `README.md` or `AGENTS.md`.
 
 ## Build, Test, and Development Commands
-- Install dependencies: `python -m pip install -e ".[dev]"`
+Run these commands from the repo root in the Hermecho environment. If Conda cannot find `hermecho` by name, use the full paths to the environment's `python` and `hermecho` executables. If the installed CLI points to another checkout, run `python src/main.py` with the same arguments.
+
+- Install or update dependencies: `python -m pip install -e ".[dev]"`
 - Compatibility install: `python -m pip install -r requirements.txt`
-- Update the project Conda environment: `conda run -n hermecho python -m pip install -e ".[dev]"`
-- Run tests from repo root: `conda run -n hermecho python -m pytest tests/ -q`
-- Run full pipeline: `conda run -n hermecho hermecho <video_file>.mp4`
-- Helpful check: `conda run -n hermecho hermecho --help`
+- Run tests: `python -m pytest tests/ -q`
+- Run full pipeline: `hermecho <video_file>.mp4`
+- Check CLI options: `hermecho --help`
 
 `ffmpeg` must be installed and available on PATH.
 Normal transcription auto-detects the source language from the first 30 seconds by default; pass `--language` to force a specific language.
@@ -40,20 +41,14 @@ On macOS, use the default `Heiti TC` font for burn-in; `PingFang TC` may render 
 - Test files: `tests/test_*.py`; test methods: `test_*`.
 - Add or update focused unit tests for any logic changes, especially around transcription normalization, OpenRouter translation chunking/fallback behavior, and subtitle burn-in handling.
 
-## Session Workflow
-- At the start of each agent session, check the current branch and worktree state before editing.
-- Review the relevant user request, plan, docs, or prior context so the session begins from the current intended direction.
-- Create a new branch only when the session is for a new feature or bug fix; use a concise descriptive branch name.
-- Before ending a session, review changed files and `git diff` so the final state is understood.
-- Run relevant tests for the work completed, or document why tests were not run.
-- Commit completed session changes with a concise imperative message.
-- Before pushing or merging a branch, inspect the branch-only changes against the base branch.
-- Update `README.md` before push or merge when changes affect user-facing behavior, setup, commands, dependencies, examples, documented workflow, or user-facing output.
-- Leave `README.md` unchanged only after confirming the branch has no documentation-impacting changes.
+## Branches and Delivery
+- Check the branch and worktree before editing. Use `main` as the base and PR target for task branches, including documentation and maintenance work.
+- Review the full branch diff against `main` before pushing or merging. Report the checks run and any gaps.
+- Update `README.md` when behavior, setup, commands, dependencies, examples, workflows, or user-facing output change.
 - For a Hermecho Cloud portrait rollout, install the compatible Hermecho release on the processor Mac before deploying Cloud; the pipeline owns the portrait subtitle cue limit.
 
 ## Commit & Pull Request Guidelines
-- Prefer concise, imperative commit subjects (e.g., `Add stage cooldown between API-heavy steps`).
+- Give each verified step a local commit with a concise, imperative subject (e.g., `Add stage cooldown between API-heavy steps`).
 - Conventional prefixes are used in history and recommended when useful: `feat:`, `refactor:`, `docs:`.
 - PRs should include:
   - what changed and why
@@ -67,6 +62,8 @@ On macOS, use the default `Heiti TC` font for burn-in; `PingFang TC` may render 
 
 ## Agent skills
 
+The guides under `docs/agents/` and decisions under `docs/adr/` are local references. Consult them when present.
+
 ### Issue tracker
 
 Issues and specs are tracked in GitHub Issues for `coletangsy/hermecho`. See `docs/agents/issue-tracker.md`.
@@ -77,7 +74,7 @@ Use the canonical triage roles `needs-triage`, `needs-info`, `ready-for-agent`, 
 
 ### Domain docs
 
-This is a single-context repository with a root `CONTEXT.md` and system-wide ADRs under `docs/adr/`. See `docs/agents/domain.md`.
+Use the shared glossary in [CONTEXT.md](CONTEXT.md). See `docs/agents/domain.md` for the local design notes.
 
 ## Documentation
 
