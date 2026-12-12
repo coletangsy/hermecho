@@ -291,6 +291,18 @@ def _response_words(response: dict[str, Any], duration: float) -> tuple[str, lis
     return text, words
 
 
+def _request_totals(records: list[dict[str, Any]]) -> tuple[float | None, float | None]:
+    """A missing or invalid measurement makes that total unknown."""
+    def total(field: str) -> float | None:
+        values = [record.get(field) for record in records]
+        if not values or not all(_finite_float(value) and value >= 0 for value in values):
+            return None
+        return sum(float(value) for value in values)
+
+    elapsed = total("elapsed_seconds")
+    return total("cost_usd"), round(elapsed, 3) if elapsed is not None else None
+
+
 def _metadata_after_timestamp_retry(
     attempts: list[dict[str, Any]], diagnostics: list[str]
 ) -> dict[str, Any]:
@@ -299,18 +311,7 @@ def _metadata_after_timestamp_retry(
         return attempts[0]
 
     metadata = dict(attempts[-1])
-    costs = [attempt.get("cost_usd") for attempt in attempts]
-    elapsed = [attempt.get("elapsed_seconds") for attempt in attempts]
-    metadata["cost_usd"] = (
-        sum(float(value) for value in costs)
-        if costs and all(_finite_float(value) and float(value) >= 0 for value in costs)
-        else None
-    )
-    metadata["elapsed_seconds"] = (
-        round(sum(float(value) for value in elapsed), 3)
-        if elapsed and all(_finite_float(value) and float(value) >= 0 for value in elapsed)
-        else None
-    )
+    metadata["cost_usd"], metadata["elapsed_seconds"] = _request_totals(attempts)
     metadata["attempt_count"] = len(attempts)
     metadata["retry_diagnostics"] = list(diagnostics)
     metadata["attempts"] = []
@@ -322,21 +323,28 @@ def _metadata_after_timestamp_retry(
     return metadata
 
 
+def _retry_evidence(error: RuntimeError) -> tuple[list[dict[str, Any]], list[str]]:
+    if isinstance(error, OpenRouterWordTimestampError):
+        return error.attempts, error.diagnostics
+    return (
+        getattr(error, "timestamp_retry_attempts", []),
+        getattr(error, "timestamp_retry_diagnostics", []),
+    )
+
+
 def _record_timestamp_retry_failure(
+    checkpoint: Path | None,
     state: dict[str, Any],
+    error: RuntimeError,
     *,
     scope: str,
     identifier: str,
-    error: BaseException,
-    status: str = "exhausted",
 ) -> None:
     """Persist charged retry metadata without retaining invalid response bodies."""
-    attempts = getattr(error, "attempts", None)
-    if not isinstance(attempts, list):
-        attempts = getattr(error, "timestamp_retry_attempts", [])
-    diagnostics = getattr(error, "diagnostics", None)
-    if not isinstance(diagnostics, list):
-        diagnostics = getattr(error, "timestamp_retry_diagnostics", [])
+    attempts, diagnostics = _retry_evidence(error)
+    exhausted = isinstance(error, OpenRouterWordTimestampError)
+    if not exhausted and not attempts:
+        return
     history = state.get("retry_history")
     if history is None:
         history = []
@@ -344,7 +352,7 @@ def _record_timestamp_retry_failure(
     if not isinstance(history, list):
         raise RuntimeError("Invalid OpenRouter retry history checkpoint.")
     record = {
-        "status": status,
+        "status": "exhausted" if exhausted else "interrupted",
         "scope": scope,
         "identifier": identifier,
         "attempt_count": len(attempts),
@@ -355,6 +363,7 @@ def _record_timestamp_retry_failure(
     if isinstance(recovery, dict):
         record["recovery"] = dict(recovery)
     history.append(record)
+    _save_checkpoint(checkpoint, state)
 
 
 def _attach_timestamp_retry_context(
@@ -387,12 +396,9 @@ def _recovery_metadata(
     original_attempts: list[dict[str, Any]],
     original_diagnostics: list[str],
     children: list[tuple[dict[str, float], list[dict[str, Any]], dict[str, Any]]],
-    *,
-    duration: float,
-    midpoint: float,
-    context: float,
+    recovery: dict[str, Any],
 ) -> dict[str, Any]:
-    original_window = {"start": 0.0, "end": duration}
+    original_window = recovery["original_window"]
     attempts = [
         {**dict(attempt), "scope": "original", "window": dict(original_window)}
         for attempt in original_attempts
@@ -400,8 +406,9 @@ def _recovery_metadata(
     ]
     diagnostics = list(original_diagnostics)
     child_provenance = []
-    for window, _words, metadata in children:
-        attempts.extend(_attempt_records(metadata, scope="recovery", window=window))
+    for window, words, metadata in children:
+        records = _attempt_records(metadata, scope="recovery", window=window)
+        attempts.extend(records)
         child_diagnostics = metadata.get("retry_diagnostics")
         if isinstance(child_diagnostics, list):
             diagnostics.extend(str(item) for item in child_diagnostics)
@@ -411,56 +418,26 @@ def _recovery_metadata(
                 "end": window["end"],
                 "offset_seconds": window["start"],
                 "provenance": "fresh_remote_words",
-                "word_count": len(_words),
-                "attempt_count": len(_attempt_records(metadata, scope="recovery", window=window)),
-                "generation_ids": [
-                    attempt.get("generation_id")
-                    for attempt in _attempt_records(metadata, scope="recovery", window=window)
-                ],
+                "word_count": len(words),
+                "attempt_count": len(records),
+                "generation_ids": [attempt.get("generation_id") for attempt in records],
             }
         )
-    costs = [attempt.get("cost_usd") for attempt in attempts]
-    elapsed = [attempt.get("elapsed_seconds") for attempt in attempts]
     aggregate = dict(children[-1][2]) if children else {}
-    aggregate["cost_usd"] = (
-        sum(float(value) for value in costs)
-        if costs and all(_finite_float(value) and float(value) >= 0 for value in costs)
-        else None
-    )
-    aggregate["elapsed_seconds"] = (
-        round(sum(float(value) for value in elapsed), 3)
-        if elapsed and all(_finite_float(value) and float(value) >= 0 for value in elapsed)
-        else None
-    )
+    aggregate["cost_usd"], aggregate["elapsed_seconds"] = _request_totals(attempts)
     aggregate["attempt_count"] = len(attempts)
     aggregate["attempts"] = attempts
     aggregate["retry_diagnostics"] = diagnostics
-    aggregate["recovery"] = {
-        "strategy": "midpoint_context",
-        "original_window": original_window,
-        "boundary": midpoint,
-        "context_seconds": context,
-        "subwindows": child_provenance,
-    }
+    aggregate["recovery"] = {**recovery, "subwindows": child_provenance}
     return aggregate
 
 
-def _attach_recovery_failure_context(
-    error: BaseException,
-    original_attempts: list[dict[str, Any]],
-    original_diagnostics: list[str],
-    child_attempts: list[dict[str, Any]] | None = None,
-    child_diagnostics: list[str] | None = None,
-    recovery: dict[str, Any] | None = None,
-) -> None:
-    attempts = [dict(attempt) for attempt in original_attempts if isinstance(attempt, dict)]
-    attempts.extend(dict(attempt) for attempt in child_attempts or [] if isinstance(attempt, dict))
-    diagnostics = list(original_diagnostics)
-    diagnostics.extend(str(item) for item in child_diagnostics or [])
-    diagnostics.append(str(error))
-    _attach_timestamp_retry_context(error, attempts, diagnostics)
-    if recovery is not None:
-        setattr(error, "timestamp_retry_recovery", dict(recovery))
+def _offset_words(words: list[dict[str, Any]], offset: float) -> list[dict[str, Any]]:
+    """Return word timings relative to the parent audio, leaving the evidence intact."""
+    return [
+        {"word": word["word"], "start": float(word["start"]) + offset, "end": float(word["end"]) + offset}
+        for word in words
+    ]
 
 
 def _recover_invalid_word_timestamps(
@@ -483,8 +460,8 @@ def _recover_invalid_word_timestamps(
     left_window = {"start": 0.0, "end": midpoint + context}
     right_window = {"start": midpoint - context, "end": duration}
     children: list[tuple[dict[str, float], list[dict[str, Any]], dict[str, Any]]] = []
-    child_attempts: list[dict[str, Any]] = []
-    child_diagnostics: list[str] = []
+    attempts = list(original_attempts)
+    diagnostics = list(original_diagnostics)
     recovery_context = {
         "strategy": "midpoint_context",
         "original_window": {"start": 0.0, "end": duration},
@@ -492,13 +469,14 @@ def _recover_invalid_word_timestamps(
         "context_seconds": context,
         "subwindows": [dict(left_window), dict(right_window)],
     }
+
+    def attach_failure(error: BaseException) -> None:
+        _attach_timestamp_retry_context(error, attempts, [*diagnostics, str(error)])
+        setattr(error, "timestamp_retry_recovery", dict(recovery_context))
+
     emit_progress(
-        "transcription",
-        "running",
-        f"Recovering {label} with shorter overlapping windows",
-        detail=recovery_context,
-        **({"current": current} if current is not None else {}),
-        **({"total": total} if total is not None else {}),
+        "transcription", "running", f"Recovering {label} with shorter overlapping windows",
+        detail=recovery_context, current=current, total=total,
     )
     try:
         with tempfile.TemporaryDirectory(prefix="hermecho-openrouter-recovery-") as temporary_dir:
@@ -508,7 +486,7 @@ def _recover_invalid_word_timestamps(
                 child_duration = window["end"] - window["start"]
                 _extract_audio(audio_path, child_audio, window["start"], child_duration)
                 try:
-                    text, words, metadata = _transcribe_validated_words(
+                    _, words, metadata = _transcribe_validated_words(
                         child_audio,
                         model,
                         language,
@@ -521,100 +499,32 @@ def _recover_invalid_word_timestamps(
                         allow_recovery=False,
                     )
                 except RuntimeError as error:
-                    error_attempts = getattr(error, "timestamp_retry_attempts", None)
-                    if not isinstance(error_attempts, list):
-                        error_attempts = getattr(error, "attempts", [])
-                    error_diagnostics = getattr(error, "timestamp_retry_diagnostics", None)
-                    if not isinstance(error_diagnostics, list):
-                        error_diagnostics = getattr(error, "diagnostics", [])
-                    child_attempts.extend(
-                        dict(attempt)
-                        for attempt in error_attempts
-                        if isinstance(attempt, dict)
-                    )
-                    child_diagnostics.extend(
-                        str(item)
-                        for item in error_diagnostics
-                    )
-                    _attach_recovery_failure_context(
-                        error,
-                        original_attempts,
-                        original_diagnostics,
-                        child_attempts,
-                        child_diagnostics,
-                        recovery_context,
-                    )
-                    wrapped = RuntimeError(
+                    error_attempts, error_diagnostics = _retry_evidence(error)
+                    attempts.extend(item for item in error_attempts if isinstance(item, dict))
+                    diagnostics.extend(str(item) for item in error_diagnostics)
+                    attach_failure(error)
+                    raise RuntimeError(
                         f"OpenRouter shorter-window recovery failed for {label} {name}: {error}"
-                    )
-                    _attach_recovery_failure_context(
-                        wrapped,
-                        original_attempts,
-                        original_diagnostics,
-                        child_attempts,
-                        child_diagnostics,
-                        recovery_context,
-                    )
-                    raise wrapped from error
+                    ) from error
                 children.append((window, words, metadata))
-                child_attempts.extend(_attempt_records(metadata, scope="recovery", window=window))
+                attempts.extend(_attempt_records(metadata, scope="recovery", window=window))
 
             left_words = children[0][1]
-            right_words = [
-                {
-                    "word": word["word"],
-                    "start": word["start"] + right_window["start"],
-                    "end": word["end"] + right_window["start"],
-                }
-                for word in children[1][1]
-            ]
-            joined = _splice_boundary_words(
-                left_words,
-                right_words,
-                right_words,
-                midpoint,
-            )
+            right_words = _offset_words(children[1][1], right_window["start"])
+            joined = _splice_boundary_words(left_words, right_words, right_words, midpoint)
             _validate_absolute_words(joined, duration)
     except RuntimeError as error:
         if not getattr(error, "timestamp_retry_attempts", None):
-            _attach_recovery_failure_context(
-                error,
-                original_attempts,
-                original_diagnostics,
-                child_attempts,
-                child_diagnostics,
-                recovery_context,
-            )
+            attach_failure(error)
         raise
     except (OSError, ValueError, TypeError, KeyError, OverflowError,
             subprocess.CalledProcessError) as error:
-        _attach_recovery_failure_context(
-            error,
-            original_attempts,
-            original_diagnostics,
-            child_attempts,
-            child_diagnostics,
-            recovery_context,
-        )
+        attach_failure(error)
         wrapped = RuntimeError(f"OpenRouter shorter-window recovery failed for {label}: {error}")
-        _attach_recovery_failure_context(
-            wrapped,
-            original_attempts,
-            original_diagnostics,
-            child_attempts,
-            child_diagnostics,
-            recovery_context,
-        )
+        attach_failure(wrapped)
         raise wrapped from error
 
-    metadata = _recovery_metadata(
-        original_attempts,
-        original_diagnostics,
-        children,
-        duration=duration,
-        midpoint=midpoint,
-        context=context,
-    )
+    metadata = _recovery_metadata(original_attempts, original_diagnostics, children, recovery_context)
     return " ".join(word["word"].strip() for word in joined), joined, metadata
 
 
@@ -636,23 +546,16 @@ def _transcribe_validated_words(
     diagnostics: list[str] = []
     for attempt_number in range(1, _MAX_WORD_TIMESTAMP_ATTEMPTS + 1):
         if attempt_number > 1:
-            fields: dict[str, Any] = {
-                "detail": {
+            emit_progress(
+                "transcription", "running",
+                f"Retrying {label} after invalid word timestamps "
+                f"(attempt {attempt_number}/{_MAX_WORD_TIMESTAMP_ATTEMPTS})",
+                detail={
                     "kind": "invalid_word_timestamps",
                     "attempt": attempt_number,
                     "max_attempts": _MAX_WORD_TIMESTAMP_ATTEMPTS,
                 },
-            }
-            if current is not None:
-                fields["current"] = current
-            if total is not None:
-                fields["total"] = total
-            emit_progress(
-                "transcription",
-                "running",
-                f"Retrying {label} after invalid word timestamps "
-                f"(attempt {attempt_number}/{_MAX_WORD_TIMESTAMP_ATTEMPTS})",
-                **fields,
+                current=current, total=total,
             )
 
         try:
@@ -669,31 +572,22 @@ def _transcribe_validated_words(
             diagnostics.append(str(error))
             if attempt_number < _MAX_WORD_TIMESTAMP_ATTEMPTS:
                 continue
+            if allow_recovery and duration >= 40.0:
+                return _recover_invalid_word_timestamps(
+                    audio_path, model, language, temperature, api_key, duration,
+                    label=label, current=current, total=total,
+                    original_attempts=attempts, original_diagnostics=diagnostics,
+                )
             diagnostic_text = "; ".join(
                 f"attempt {index}: {message}"
                 for index, message in enumerate(diagnostics, start=1)
             )
-            exhausted = OpenRouterWordTimestampError(
+            raise OpenRouterWordTimestampError(
                 f"{diagnostics[-1]} (after {attempt_number} attempts; "
                 f"diagnostics: {diagnostic_text})",
                 attempts=attempts,
                 diagnostics=diagnostics,
-            )
-            if allow_recovery and duration >= 40.0:
-                return _recover_invalid_word_timestamps(
-                    audio_path,
-                    model,
-                    language,
-                    temperature,
-                    api_key,
-                    duration,
-                    label=label,
-                    current=current,
-                    total=total,
-                    original_attempts=attempts,
-                    original_diagnostics=diagnostics,
-                )
-            raise exhausted from error
+            ) from error
         except RuntimeError as error:
             _attach_timestamp_retry_context(error, attempts, diagnostics)
             raise
@@ -720,41 +614,23 @@ def _validate_cached_words(words: Any, duration: float, text: Any) -> bool:
 
 def _chunk_specs(duration: float) -> list[dict[str, float]]:
     specs: list[dict[str, float]] = []
-    index = 0
     core_start = 0.0
     while core_start < duration:
         core_end = min(core_start + CHUNK_SECONDS, duration)
-        # Each request has one second of context on either side, while the
-        # non-overlapping core owns the returned words.
-        extract_start = max(0.0, core_start - OVERLAP_SECONDS)
-        extract_end = min(duration, core_end + OVERLAP_SECONDS)
-        specs.append(
-            {
-                "index": float(index),
-                "start": extract_start,
-                "end": extract_end,
-                "core_start": core_start,
-                "core_end": core_end,
-            }
-        )
-        if core_end >= duration:
-            break
+        specs.append({
+            "index": float(len(specs)),
+            "start": max(0.0, core_start - OVERLAP_SECONDS),
+            "end": min(duration, core_end + OVERLAP_SECONDS),
+            "core_start": core_start,
+            "core_end": core_end,
+        })
         core_start = core_end
-        index += 1
     return specs
 
 
 def _chunk_fingerprint(config_fingerprint: str, spec: dict[str, float]) -> str:
-    return _fingerprint(
-        {
-            "config": config_fingerprint,
-            "index": int(spec["index"]),
-            "start": spec["start"],
-            "end": spec["end"],
-            "core_start": spec["core_start"],
-            "core_end": spec["core_end"],
-        }
-    )
+    # Checkpoint keys use an integer index even though time ranges are floats.
+    return _fingerprint({"config": config_fingerprint, **spec, "index": int(spec["index"])})
 
 
 def _new_checkpoint(config: dict[str, Any], fingerprint: str, duration: float) -> dict[str, Any]:
@@ -784,7 +660,9 @@ def _load_checkpoint(path: Path, config_fingerprint: str, config: dict[str, Any]
     return raw
 
 
-def _save_checkpoint(path: Path, state: dict[str, Any]) -> None:
+def _save_checkpoint(path: Path | None, state: dict[str, Any]) -> None:
+    if path is None:
+        return
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         _write_json(path, state)
@@ -842,15 +720,7 @@ def _words_for_output(
     kept: list[dict[str, Any]] = []
     previous_spec: Optional[dict[str, float]] = None
     for spec, record in chunks:
-        offset = spec["start"]
-        absolute_words = [
-            {
-                "word": word["word"],
-                "start": float(word["start"]) + offset,
-                "end": float(word["end"]) + offset,
-            }
-            for word in record["words"]
-        ]
+        absolute_words = _offset_words(record["words"], spec["start"])
         if previous_spec is not None:
             overlap_start = spec["start"]
             overlap_end = previous_spec["end"]
@@ -1029,8 +899,7 @@ def transcribe_openrouter(
     }
     state["assembly_fingerprint"] = _fingerprint(state["assembly_policy"])
     state["status"] = "partial"
-    if checkpoint is not None:
-        _save_checkpoint(checkpoint, state)
+    _save_checkpoint(checkpoint, state)
 
     specs = _chunk_specs(float(duration))
     completed: list[tuple[dict[str, float], dict[str, Any]]] = []
@@ -1070,51 +939,24 @@ def transcribe_openrouter(
                     audio = Path(temporary_dir) / "boundary.mp3"
                     _extract_audio(source_path, audio, start, end - start)
                     text, words, metadata = _transcribe_validated_words(
-                        audio,
-                        model,
-                        language,
-                        float(temperature),
-                        api_key,
-                        end - start,
+                        audio, model, language, float(temperature), api_key, end - start,
                         label=f"boundary audio near {boundary:g}s",
                         current=len(completed),
                         total=len(specs),
                     )
-            except OpenRouterWordTimestampError as error:
-                _record_timestamp_retry_failure(
-                    state,
-                    scope="boundary",
-                    identifier=str(boundary),
-                    error=error,
-                )
-                if checkpoint is not None:
-                    _save_checkpoint(checkpoint, state)
-                # A repair must never change the selected transcription source.
-                raise RuntimeError(f"OpenRouter boundary repair near {boundary:g}s failed: {error}") from error
-            except RuntimeError as error:
-                if getattr(error, "timestamp_retry_attempts", None):
-                    _record_timestamp_retry_failure(
-                        state,
-                        scope="boundary",
-                        identifier=str(boundary),
-                        error=error,
-                        status="interrupted",
-                    )
-                    if checkpoint is not None:
-                        _save_checkpoint(checkpoint, state)
-                # A repair must never change the selected transcription source.
-                raise RuntimeError(f"OpenRouter boundary repair near {boundary:g}s failed: {error}") from error
-            except (OSError, ValueError, TypeError, KeyError, OverflowError,
+            except (RuntimeError, OSError, ValueError, TypeError, KeyError, OverflowError,
                     subprocess.CalledProcessError) as error:
-                # A repair must never change the selected transcription source.
+                if isinstance(error, RuntimeError):
+                    _record_timestamp_retry_failure(
+                        checkpoint, state, error, scope="boundary", identifier=str(boundary)
+                    )
+                # A failed boundary repair must never trigger a change of backend.
                 raise RuntimeError(f"OpenRouter boundary repair near {boundary:g}s failed: {error}") from error
             record = {"fingerprint": repair_fingerprint, "start": start, "end": end,
                       "text": text, "words": words, "metadata": metadata}
             repairs[str(boundary)] = record
-            if checkpoint is not None:
-                _save_checkpoint(checkpoint, state)
-        bridge = [{"word": word["word"], "start": word["start"] + start,
-                   "end": word["end"] + start} for word in record["words"]]
+            _save_checkpoint(checkpoint, state)
+        bridge = _offset_words(record["words"], start)
         result = _splice_boundary_words(left, right, bridge, boundary)
         used_repairs.append(({}, record))
         return result
@@ -1129,7 +971,8 @@ def transcribe_openrouter(
                               current=len(completed), total=len(specs))
                 continue
 
-            chunk_path = temporary_root / f"chunk-{int(spec['index']):04d}.mp3"
+            index = int(spec["index"])
+            chunk_path = temporary_root / f"chunk-{index:04d}.mp3"
             chunk_duration = spec["end"] - spec["start"]
             emit_progress("transcription", "running", "Transcribing audio chunk",
                           current=len(completed) + 1, total=len(specs))
@@ -1137,45 +980,23 @@ def transcribe_openrouter(
                 _extract_audio(source_path, chunk_path, spec["start"], chunk_duration)
             except (OSError, ValueError, TypeError, subprocess.CalledProcessError) as error:
                 raise RuntimeError(
-                    f"Unable to extract OpenRouter transcription chunk {int(spec['index'])}."
+                    f"Unable to extract OpenRouter transcription chunk {index}."
                 ) from error
             try:
                 text, words, metadata = _transcribe_validated_words(
-                    chunk_path,
-                    model,
-                    language,
-                    float(temperature),
-                    api_key,
-                    chunk_duration,
-                    label=f"audio chunk {int(spec['index'])}",
+                    chunk_path, model, language, float(temperature), api_key, chunk_duration,
+                    label=f"audio chunk {index}",
                     current=len(completed) + 1,
                     total=len(specs),
                 )
-            except OpenRouterWordTimestampError as error:
-                _record_timestamp_retry_failure(
-                    state,
-                    scope="chunk",
-                    identifier=str(int(spec["index"])),
-                    error=error,
-                )
-                if checkpoint is not None:
-                    _save_checkpoint(checkpoint, state)
-                raise
             except RuntimeError as error:
-                if getattr(error, "timestamp_retry_attempts", None):
-                    _record_timestamp_retry_failure(
-                        state,
-                        scope="chunk",
-                        identifier=str(int(spec["index"])),
-                        error=error,
-                        status="interrupted",
-                    )
-                    if checkpoint is not None:
-                        _save_checkpoint(checkpoint, state)
+                _record_timestamp_retry_failure(
+                    checkpoint, state, error, scope="chunk", identifier=str(index)
+                )
                 raise
             except (OSError, TypeError, ValueError, KeyError, OverflowError) as error:
                 raise RuntimeError(
-                    f"OpenRouter transcription chunk {int(spec['index'])} returned invalid data."
+                    f"OpenRouter transcription chunk {index} returned invalid data."
                 ) from error
 
             record = {
@@ -1191,10 +1012,9 @@ def transcribe_openrouter(
             }
             if "recovery" in metadata:
                 record["recovery_metadata_fingerprint"] = _fingerprint(metadata)
-            state["chunks"][str(int(spec["index"]))] = record
+            state["chunks"][str(index)] = record
             state["status"] = "partial"
-            if checkpoint is not None:
-                _save_checkpoint(checkpoint, state)
+            _save_checkpoint(checkpoint, state)
             completed.append((spec, record))
 
     words = _words_for_output(completed, float(duration), boundary_resolver=repair_boundary)
@@ -1203,8 +1023,7 @@ def transcribe_openrouter(
     state["metadata"] = _aggregate_metadata(
         [*completed, *used_repairs], retry_history=state.get("retry_history")
     )
-    if checkpoint is not None:
-        _save_checkpoint(checkpoint, state)
+    _save_checkpoint(checkpoint, state)
     return segments
 
 
@@ -1213,33 +1032,16 @@ def _aggregate_metadata(
     *,
     retry_history: Any = None,
 ) -> dict[str, Any]:
-    metadata = [
+    all_metadata = [
         record["metadata"] if isinstance(record.get("metadata"), dict) else {}
         for _spec, record in chunks
     ]
-    charged_history: list[dict[str, Any]] = []
     if isinstance(retry_history, list):
         for history in retry_history:
-            if not isinstance(history, dict):
-                continue
-            attempts = history.get("attempts")
+            attempts = history.get("attempts") if isinstance(history, dict) else None
             if isinstance(attempts, list):
-                charged_history.extend(
-                    dict(attempt) for attempt in attempts if isinstance(attempt, dict)
-                )
-    all_metadata = [*metadata, *charged_history]
-    costs = [item.get("cost_usd") for item in all_metadata]
-    elapsed = [item.get("elapsed_seconds") for item in all_metadata]
-    cost = (
-        sum(float(value) for value in costs)
-        if costs and all(_finite_float(value) and value >= 0 for value in costs)
-        else None
-    )
-    elapsed_seconds = (
-        round(sum(float(value) for value in elapsed), 3)
-        if elapsed and all(_finite_float(value) and value >= 0 for value in elapsed)
-        else None
-    )
+                all_metadata.extend(item for item in attempts if isinstance(item, dict))
+    cost, elapsed_seconds = _request_totals(all_metadata)
     request_metadata = []
     for item in all_metadata:
         attempts = item.get("attempts")
