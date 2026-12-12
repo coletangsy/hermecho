@@ -12,6 +12,7 @@
 
 ### Documentation
 
+- Updated [AGENTS.md](AGENTS.md) to cover task branches for every change, a local commit after each verified step, and checks in the Hermecho Python environment.
 - Documented module responsibilities and the files produced by each video and imported SRT workflow.
 - Added repository guidance links, a transcription and delivery architecture overview, and a changelog on 2026-11-07.
 
