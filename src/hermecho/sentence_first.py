@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import copy
 import math
+from collections import Counter
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 
 from .subtitles import (
     DeliveryDiagnostic,
@@ -60,27 +61,25 @@ class SentenceFirstError(ValueError):
 
 
 def _timestamp(value: Any, label: str) -> float:
+    message = f"Sentence-first delivery requires valid Source Word timestamps ({label})."
     try:
         timestamp = float(value)
     except (TypeError, ValueError) as error:
-        raise SentenceFirstError(
-            f"Sentence-first delivery requires valid Source Word timestamps ({label})."
-        ) from error
+        raise SentenceFirstError(message) from error
     if not math.isfinite(timestamp) or timestamp < 0:
-        raise SentenceFirstError(
-            f"Sentence-first delivery requires valid Source Word timestamps ({label})."
-        )
+        raise SentenceFirstError(message)
     return timestamp
 
 
-def _word_entries(segments: List[Dict]) -> List[Dict[str, Any]]:
-    entries: List[Dict[str, Any]] = []
+def _word_entries(segments: List[Dict]) -> Iterator[Dict[str, Any]]:
+    """Validate words in order, retaining only the pending sentence during grouping."""
     previous_end: Optional[float] = None
     for segment_index, segment in enumerate(segments):
         text = segment.get("text", "")
         if not isinstance(text, str):
             raise SentenceFirstError("Sentence-first delivery requires source text.")
-        if not text.strip() or text.strip() == "[no speech]":
+        text = text.strip()
+        if text in {"", "[no speech]"}:
             continue
         words = segment.get("words")
         if not isinstance(words, list) or not words:
@@ -92,8 +91,7 @@ def _word_entries(segments: List[Dict]) -> List[Dict[str, Any]]:
                 raise SentenceFirstError(
                     "Sentence-first delivery requires Source Word timestamps."
                 )
-            word_text = word["word"]
-            if not word_text.strip():
+            if not word["word"].strip():
                 raise SentenceFirstError(
                     "Sentence-first delivery requires non-empty Source Words."
                 )
@@ -112,27 +110,21 @@ def _word_entries(segments: List[Dict]) -> List[Dict[str, Any]]:
                     "Sentence-first delivery requires ordered, non-overlapping Source Word timing."
                 )
             previous_end = end
-            entries.append(
-                {
-                    "word": copy.deepcopy(word),
-                    "segment_text": text,
-                    "segment_index": segment_index,
-                    "word_index": word_index,
-                    "segment_word_count": len(words),
-                    "segment_last": word_index == len(words) - 1,
-                    "start": start,
-                    "end": end,
-                }
-            )
-    return entries
+            yield {
+                "word": word,
+                "segment_text": text,
+                "segment_index": segment_index,
+                "word_index": word_index,
+                "segment_word_count": len(words),
+                "start": start,
+                "end": end,
+            }
 
 
 def _ends_with_terminal_punctuation(entry: Dict[str, Any]) -> bool:
-    word_text = entry["word"]["word"].rstrip()
-    segment_text = entry["segment_text"].rstrip()
-    return bool(
-        (word_text and word_text[-1] in TERMINAL_PUNCTUATION)
-        or (entry["segment_last"] and segment_text and segment_text[-1] in TERMINAL_PUNCTUATION)
+    last_in_segment = entry["word_index"] + 1 == entry["segment_word_count"]
+    return entry["word"]["word"].rstrip()[-1] in TERMINAL_PUNCTUATION or (
+        last_in_segment and entry["segment_text"][-1] in TERMINAL_PUNCTUATION
     )
 
 
@@ -151,45 +143,30 @@ def _best_safety_split(
 
 
 def _source_sentence(entries: List[Dict[str, Any]], indices: List[int]) -> Dict:
-    source_words = [copy.deepcopy(entry["word"]) for entry in entries]
-    text_parts: List[str] = []
-    segment_entry_counts: Dict[int, int] = {}
+    counts = Counter(entry["segment_index"] for entry in entries)
+    parts: List[str] = []
     for entry in entries:
-        segment_entry_counts[entry["segment_index"]] = (
-            segment_entry_counts.get(entry["segment_index"], 0) + 1
-        )
-    for entry in entries:
-        if (
-            entry["word_index"] == 0
-            and entry["segment_word_count"]
-            == segment_entry_counts[entry["segment_index"]]
-        ):
-            text_parts.append(entry["segment_text"].strip())
-        elif not text_parts or text_parts[-1] != entry["segment_text"].strip():
-            text_parts.append(entry["word"]["word"])
+        # A complete ASR segment may preserve spacing or punctuation missing from its words.
+        if entry["word_index"] == 0 and counts[entry["segment_index"]] == entry["segment_word_count"]:
+            parts.append(entry["segment_text"])
+        elif not parts or parts[-1] != entry["segment_text"]:
+            parts.append(entry["word"]["word"])
     text = ""
-    for part in text_parts:
-        if not part:
-            continue
-        if (
-            text
-            and text[-1].isalnum()
-            and part[0].isalnum()
-            and text[-1].isascii()
-            and part[0].isascii()
-        ):
-            text += " "
-        text += part
-    text = text.strip()
-    if not text:
-        text = "".join(word["word"] for word in source_words).strip()
+    for part in parts:
+        text = _append_source_part(text, part)
     return {
         "start": entries[0]["start"],
         "end": entries[-1]["end"],
-        "text": text,
-        "source_words": source_words,
+        "text": text.strip(),
+        "source_words": [copy.deepcopy(entry["word"]) for entry in entries],
         "source_word_indices": indices,
     }
+
+
+def _append_source_part(text: str, part: str) -> str:
+    if text and text[-1].isascii() and part[0].isascii() and text[-1].isalnum() and part[0].isalnum():
+        text += " "
+    return text + part
 
 
 def _assemble_source_text(words: Sequence[Dict]) -> str:
@@ -202,24 +179,9 @@ def _assemble_source_text(words: Sequence[Dict]) -> str:
         if text and not text[-1].isspace() and part[0].isspace():
             text += " "
         stripped = part.strip()
-        if not stripped:
-            continue
-        if (
-            text
-            and text[-1].isalnum()
-            and stripped[0].isalnum()
-            and text[-1].isascii()
-            and stripped[0].isascii()
-        ):
-            text += " "
-        text += stripped
+        if stripped:
+            text = _append_source_part(text, stripped)
     return text.strip()
-
-
-def _source_text_matches_words(text: str, words: Sequence[Dict]) -> bool:
-    expected = source_content_signature(_assemble_source_text(words))
-    actual = source_content_signature(text)
-    return bool(expected) and actual == expected
 
 
 def _merged_source_sentence(
@@ -238,14 +200,16 @@ def _merged_source_sentence(
             raise SentenceFirstError("Source Sentence groups must be contiguous.")
         words.extend(sentence_words)
         indices.extend(sentence_indices)
-    merged_text = text.strip() if isinstance(text, str) else _assemble_source_text(words)
-    if not _source_text_matches_words(merged_text, words):
+    original = _assemble_source_text(words)
+    merged_text = text.strip() if isinstance(text, str) else original
+    expected = source_content_signature(original)
+    if not expected or source_content_signature(merged_text) != expected:
         raise SentenceFirstError("Source Sentence review rewrote Source Words.")
     return {
         "start": float(words[0]["start"]),
         "end": float(words[-1]["end"]),
         "text": merged_text,
-        "source_words": copy.deepcopy(words),
+        "source_words": words,
         "source_word_indices": indices,
     }
 
@@ -483,7 +447,6 @@ def build_source_sentences(
     """Group immutable Source Words into deterministic Source Sentences."""
     if pause_threshold < 0 or safety_duration <= 0:
         raise ValueError("Sentence boundary thresholds must be positive.")
-    entries = _word_entries(segments)
     sentences: List[Dict] = []
     pending: List[Dict[str, Any]] = []
     next_source_index = 0
@@ -493,12 +456,10 @@ def build_source_sentences(
         if not values:
             return
         indices = list(range(next_source_index, next_source_index + len(values)))
-        sentence = _source_sentence(values, indices)
-        if sentence["text"]:
-            sentences.append(sentence)
+        sentences.append(_source_sentence(values, indices))
         next_source_index += len(values)
 
-    for entry in entries:
+    for entry in _word_entries(segments):
         while pending:
             gap = entry["start"] - pending[-1]["end"]
             if gap >= pause_threshold:
@@ -509,10 +470,6 @@ def build_source_sentences(
             if elapsed < safety_duration:
                 break
             split_at = _best_safety_split(pending, entry, safety_duration)
-            if split_at >= len(pending):
-                flush(pending)
-                pending = []
-                break
             flush(pending[:split_at])
             pending = pending[split_at:]
 

@@ -13,6 +13,13 @@ from hermecho.sentence_first import (
 
 
 class TestSourceSentences(unittest.TestCase):
+    def test_grouping_keeps_nested_word_evidence_independent_of_the_input(self) -> None:
+        word = {"word": "Hello", "start": 0, "end": 1, "tokens": [1, 2]}
+        result = build_source_sentences([{"text": "Hello!", "words": [word]}])
+        self.assertEqual(result[0]["text"], "Hello!")
+        result[0]["source_words"][0]["tokens"].append(3)
+        self.assertEqual(word["tokens"], [1, 2])
+
     def test_merges_segments_at_sentence_boundaries_and_omits_no_speech(self) -> None:
         first_words = [
             {"word": "첫 ", "start": 0.0, "end": 0.4},
