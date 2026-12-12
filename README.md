@@ -293,7 +293,18 @@ Run `hermecho --help` for the full list.
 | `--stage-cooldown` | Delay between stages, default `60`; use `0` to disable. |
 | `--force` | Recompute all stages instead of reusing completed checkpoints. |
 
-Outputs are written under `output/<video_basename>/` with a `YYYYMMDD_HHMMSS` timestamp. Each video also keeps one versioned, atomic `.hermecho-checkpoint.json`: matching completed transcription, accepted Source Sentence grouping, and Translation-Gate-approved chunks resume automatically; changing the grouping fingerprint invalidates downstream translation chunks; `--force` bypasses it. MLX transcription skips segments with non-finite or reversed segment or word timestamps before checkpointing and reports the exclusions as a warning. Translated runs also write a matching `*_subtitle_bundle.json` and `*_delivery_gate.txt` report. Bundles separate complete saved cues from render omissions and record source fingerprints and policy versions. The `source_timing_diagnostics` field preserves suspicious Source Word timing as warnings without rewriting words or timestamps; the delivery report includes those warnings.
+## Outputs and resume
+
+Hermecho writes timestamped files under `output/<video_basename>/`. Each generation has a `YYYYMMDD_HHMMSS` timestamp and a unique suffix.
+
+- `--transcribe-only` writes `*_transcript.srt` and stops.
+- Translation from video writes `*_subtitles.srt`, `*_subtitle_bundle.json` and `*_delivery_gate.txt`. Add `--save-source-transcript` for `*_transcript_source.srt`.
+- Translation with `--source-srt` writes both source and translated SRT files. Its diagnostics are in `*_subtitle_bundle.json` without a separate text report.
+- Both translation paths also write `*_render.srt` and `*_translated.mp4` unless you use `--srt-only`.
+
+The bundle records the source fingerprint, policy versions, all saved cues and render omissions. Suspicious Source Word timing appears in `source_timing_diagnostics` and in the video translation report. These warnings leave the original timings intact.
+
+Hermecho atomically updates `.hermecho-checkpoint.json` for each video. Matching transcriptions, accepted Source Sentence groupings and approved translation chunks resume automatically. A new grouping fingerprint invalidates downstream translations. Use `--force` to bypass reuse. MLX warns and skips segments with non-finite or reversed segment or word timestamps before checkpointing.
 
 ## Hermecho Cloud rollout
 
@@ -301,24 +312,9 @@ Before deploying Hermecho Cloud changes that accept portrait jobs, install the c
 
 ## Development
 
-Project metadata lives in `pyproject.toml`. Runtime code is packaged under `src/hermecho/`; `src/main.py` is only a compatibility wrapper.
+Project metadata lives in `pyproject.toml`. See [Code structure](ARCHITECTURE.md#code-structure) for the entry points and module responsibilities under `src/hermecho/`.
 
-```text
-src/
-├── main.py
-└── hermecho/
-    ├── cli.py
-    ├── pipeline.py
-    ├── sentence_first.py
-    ├── transcription.py
-    ├── translation.py
-    ├── prompts.py
-    ├── subtitles.py
-    ├── video_processing.py
-    └── utils.py
-```
-
-Run tests:
+Run the Python suite from the repository root.
 
 ```bash
 conda run -n hermecho python -m pytest tests/ -q

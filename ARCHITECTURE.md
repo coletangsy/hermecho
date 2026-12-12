@@ -2,35 +2,48 @@
 
 ## Purpose and trust boundary
 
-Hermecho turns Korean-audio video or explicitly imported source subtitles into Traditional Chinese (Taiwan) subtitles and, optionally, a burned-in MP4. It is a local CLI with external model and media-tool boundaries. The normal transcription backend is local Whisper; uploading audio to OpenRouter requires the explicit OpenRouter backend flag and credentials.
+Hermecho turns Korean-audio video or explicitly imported source subtitles into Traditional Chinese (Taiwan) subtitles and, optionally, a burned-in MP4. It is a local CLI with external model and media-tool boundaries. The normal transcription backend is local Whisper. Uploading audio to OpenRouter requires the explicit OpenRouter backend flag and credentials.
 
 ## Pipeline
 
 ```text
-video or --source-srt
-        ↓
-audio extraction / source-subtitle import
-        ↓
-selected transcription backend
-  ├─ local Whisper / approved MLX path
-  └─ explicit OpenRouter word-timestamp path
-        ↓
-Source Words → sentence-first grouping
-        ↓
-OpenRouter Translation Gate + Locked Terms
-        ↓
-Delivery Gate and subtitle bundle
-        ├─ source/translated SRT
-        └─ optional visible-interval SRT → ffmpeg burn-in MP4
+Video                                                --source-srt
+  ↓                                                    ↓
+Extract audio                                        Read imported cues
+  ↓                                                    │
+Transcribe → --transcribe-only → transcript SRT        │
+  ↓                                                    │
+Group Source Words into sentences                      │
+  └───────────────────────┬────────────────────────────┘
+                          ↓
+           Translation Gate + Locked Terms
+                          ↓
+            Saved SRT and subtitle bundle
+                          ↓  unless --srt-only
+              Render SRT → FFmpeg → MP4
 ```
 
-`src/hermecho/cli.py` and `src/main.py` expose the command. `transcription.py`, `openrouter_transcription.py`, and `asr_comparison.py` own acquisition and comparison. `sentence_first.py`, `subtitles.py`, and `subtitle_bundle.py` preserve cue identity, millisecond timing, source references, and diagnostics. `translation.py` and `prompts.py` perform the model translation and response checks. `pipeline.py`, `checkpoints.py`, `progress.py`, and `video_processing.py` coordinate resumable work, progress, and media rendering.
+The translation path pairs each translated cue with one source cue. The saved SRT keeps every source interval, including zero-duration cues. Only the render SRT clips intervals to the video or omits cues without a visible interval. The bundle records both the complete pairs and the reasons for omissions.
 
-Saved SRT output preserves every source cue and its timing, including zero-duration cues. Rendering uses a separate visible-interval view and may omit invalid/outside-video cues with reasons; it does not rewrite or shorten the saved subtitle files. Versioned subtitle bundles retain the source fingerprint, policy, diagnostics, and render omissions.
+## Code structure
+
+The installed command runs `src/hermecho/cli.py`. The compatibility entry point `src/main.py` delegates to it. The modules below live in `src/hermecho/`.
+
+| Responsibility | Modules |
+| --- | --- |
+| CLI and orchestration | `cli.py` uses the defaults from `PipelineConfig` in `pipeline.py`, with a CLI-specific font directory. The pipeline selects the input path and coordinates progress through `progress.py`. |
+| Transcription | `transcription.py` selects the backend and runs local Whisper or MLX. `openrouter_transcription.py` manages remote chunks, timestamp recovery and request accounting. |
+| Source timing | `sentence_first.py` validates Source Words and groups them into sentences. `subtitle_bundle.py` reads imported SRT cues directly, preserving their boundaries. |
+| Translation | `prompts.py` builds requests. `translation.py` validates translated IDs and Locked Terms, retries rejected entries and restores markers. `utils.py` loads reference material and provides shared validators. |
+| Resume | `checkpoints.py` validates records on load and before saving. Each stage checks its fingerprint. A cached grouping still requires valid transcription words. |
+| Output | `subtitles.py` generates SRT and measures presentation quality. `subtitle_bundle.py` pairs cues, records diagnostics and calculates visible intervals. `video_processing.py` runs FFmpeg and ffprobe. |
+
+Boundary review, Fit Repair and Alignment remain available as standalone helpers. The CLI uses deterministic grouping and saves translations with their original timing, without requesting those additional model calls.
 
 ## Evaluation and operational boundaries
 
-- ASR comparison and OpenRouter evaluation produce review artifacts; they do not silently change the normal backend or approve a model.
+- `asr_comparison.py` checks Whisper and MLX under the same CLI settings. Automatic MLX selection requires a supported runtime, complete evidence, a faster median transcription time and explicit human approval.
+- `openrouter_asr_evaluation.py` uses the transcription and media helpers to produce separate review artifacts under its own spending limit.
 - Invalid word timings, missing anchors, malformed responses, authentication failures, and missing credentials block the relevant path. Do not invent a local fallback for a request that explicitly requires remote evidence.
 - `ffmpeg` with subtitle filter support is required for burn-in. Keep `.env`, model weights, media, and generated output local.
-- The proportionate checks are `pytest -q` and focused test modules under `tests/`; inspect bundle and gate reports even when the CLI exits successfully.
+- Run `pytest -q` and inspect the expected artifacts even when the CLI exits successfully. Some blocked stages report an error through progress events and return normally.
