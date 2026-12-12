@@ -104,6 +104,28 @@ class TestCheckpointStore(unittest.TestCase):
             self.assertEqual(resumed.load_transcription("first"), segments)
             self.assertIsNone(resumed.load_transcription("second"))
 
+    def test_interrupted_chunk_write_preserves_memory_and_disk_snapshots(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "checkpoint.json")
+            store = CheckpointStore(path)
+            accepted = {"0": "你好"}
+            store.save_accepted_translation_chunk("job", 0, "first", accepted)
+            accepted["0"] = "modified after save"
+            loaded = store.load_accepted_translation_chunk("job", 0, "first", ["0"])
+            self.assertEqual(loaded, {"0": "你好"})
+            loaded["0"] = "modified after load"
+
+            with patch("hermecho.checkpoints.os.replace", side_effect=OSError("interrupted")):
+                with self.assertRaises(OSError):
+                    store.save_accepted_translation_chunk("job", 1, "second", {"1": "再見"})
+
+            for snapshot in (store, CheckpointStore(path)):
+                self.assertEqual(
+                    snapshot.load_accepted_translation_chunk("job", 0, "first", ["0"]),
+                    {"0": "你好"},
+                )
+                self.assertIsNone(snapshot.load_accepted_translation_chunk("job", 1, "second", ["1"]))
+
     def test_partial_or_version_incompatible_checkpoint_is_ignored(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_dir:
             checkpoint_path = os.path.join(temporary_dir, "checkpoint.json")
