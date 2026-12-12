@@ -15,6 +15,19 @@ def test_source_srt_accepts_studio_identifiers_settings_and_decimal_separator(tm
     ]
 
 
+def test_source_srt_retains_multiline_text_and_checks_clock_fields(tmp_path):
+    import pytest
+    from hermecho.subtitle_bundle import read_source_srt
+
+    source = tmp_path / "source.srt"
+    source.write_bytes(b"\xef\xbb\xbf1\r\n00:00:00,000 --> 00:00:00.000\r\n  One\r\nTwo  \r\n")
+    assert read_source_srt(str(source)) == [{"start": 0.0, "end": 0.0, "text": "  One\nTwo  "}]
+    for invalid in ("00:60:00,000", "00:00:60.000"):
+        source.write_text(f"00:00:00,000 --> {invalid}\ntext\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="Invalid source SRT time in block 1"):
+            read_source_srt(str(source))
+
+
 def test_translation_preserves_source_no_speech_markers_without_model_requests():
     from hermecho.translation import translate_segments
     source = [{"start": 2.0, "end": 3.0, "text": "[no speech]"}]
