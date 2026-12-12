@@ -85,6 +85,11 @@ class TestTranscribeAudio(unittest.TestCase):
                         self.assertNotIn("carry_initial_prompt", kwargs)
                         self.assertIsNone(kwargs["language"])
                         self.assertEqual(kwargs["temperature"], 0.2)
+                        self.assertTrue(kwargs["word_timestamps"])
+                        self.assertFalse(kwargs["fp16"])
+                        self.assertFalse(kwargs["condition_on_previous_text"])
+                        self.assertEqual(kwargs["no_speech_threshold"], 0.85)
+                        self.assertEqual(kwargs["compression_ratio_threshold"], 1.7)
         finally:
             os.unlink(path)
 
