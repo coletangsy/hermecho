@@ -288,46 +288,38 @@ def _review_decision_map(response: Any, candidate_indices: Sequence[int]) -> Dic
         raise ValueError("Source Sentence review did not return a JSON object.")
     raw_decisions = response.get("decisions")
     decisions: Dict[int, Dict[str, Any]] = {}
+
+    def add(index: int, decision: Any) -> None:
+        if index in decisions:
+            raise ValueError("Source Sentence review repeated a boundary index.")
+        if isinstance(decision, bool):
+            decision = {"merge": decision}
+        elif isinstance(decision, str) and decision in {"merge", "keep"}:
+            decision = {"action": decision}
+        if not isinstance(decision, dict):
+            raise ValueError("Source Sentence review contained an invalid decision.")
+        merge = decision.get("merge")
+        if merge is None and isinstance(decision.get("action"), str):
+            merge = decision["action"] == "merge"
+        if type(merge) is not bool:
+            raise ValueError("Source Sentence review contained an invalid merge action.")
+        decisions[index] = {"merge": merge, "text": decision.get("text")}
+
     if isinstance(raw_decisions, list):
         for decision in raw_decisions:
             if not isinstance(decision, dict):
                 raise ValueError("Source Sentence review contained an invalid decision.")
-            raw_index = decision.get("boundary_index", decision.get("index"))
-            if type(raw_index) is not int:
+            index = decision.get("boundary_index", decision.get("index"))
+            if type(index) is not int:
                 raise ValueError("Source Sentence review contained an invalid boundary index.")
-            if raw_index in decisions:
-                raise ValueError("Source Sentence review repeated a boundary index.")
-            merge = decision.get("merge")
-            if merge is None:
-                action = decision.get("action")
-                merge = action == "merge" if isinstance(action, str) else None
-            if type(merge) is not bool:
-                raise ValueError("Source Sentence review contained an invalid merge action.")
-            decisions[raw_index] = {"merge": merge, "text": decision.get("text")}
+            add(index, decision)
     elif isinstance(raw_decisions, dict):
-        for raw_index, decision in raw_decisions.items():
+        for key, decision in raw_decisions.items():
             try:
-                boundary_index = int(raw_index)
+                index = int(key)
             except (TypeError, ValueError) as error:
                 raise ValueError("Source Sentence review contained an invalid boundary index.") from error
-            if boundary_index in decisions:
-                raise ValueError("Source Sentence review repeated a boundary index.")
-            if isinstance(decision, bool):
-                merge = decision
-                text = None
-            elif isinstance(decision, str) and decision in {"merge", "keep"}:
-                merge = decision == "merge"
-                text = None
-            elif isinstance(decision, dict):
-                merge = decision.get("merge")
-                if merge is None and isinstance(decision.get("action"), str):
-                    merge = decision["action"] == "merge"
-                text = decision.get("text")
-            else:
-                raise ValueError("Source Sentence review contained an invalid decision.")
-            if type(merge) is not bool:
-                raise ValueError("Source Sentence review contained an invalid merge action.")
-            decisions[boundary_index] = {"merge": merge, "text": text}
+            add(index, decision)
     elif isinstance(response.get("merge_boundaries"), list):
         merge_boundaries = response["merge_boundaries"]
         if any(type(index) is not int for index in merge_boundaries):
@@ -522,8 +514,8 @@ def _delivery_cue(
         "end": float(words[-1]["end"]),
         "text": text,
         "source_text": sentence.get("source_text", sentence.get("text", "")),
-        "source_words": copy.deepcopy(words),
-        "source_word_indices": list(indices),
+        "source_words": words,
+        "source_word_indices": indices,
     }
 
 
@@ -539,13 +531,8 @@ def _has_text_repair_limit(result: DeliveryGateResult) -> bool:
 
 
 def _should_fit_repair(result: DeliveryGateResult) -> bool:
-    return any(
-        diagnostic.code == "rendered_lines"
-        or (
-            diagnostic.severity == "Repair Limit"
-            and diagnostic.code in {"cps", "cue_cells", "line_cells"}
-        )
-        for diagnostic in result.diagnostics
+    return _has_text_repair_limit(result) or any(
+        diagnostic.code == "rendered_lines" for diagnostic in result.diagnostics
     )
 
 
@@ -555,11 +542,7 @@ def _has_alignment_repair_limit(
     can_split_duration: bool,
     profile: DeliveryProfile,
 ) -> bool:
-    if _has_text_repair_limit(result) or any(
-        diagnostic.code == "rendered_lines"
-        and diagnostic.severity in {"Warning", "Repair Limit"}
-        for diagnostic in result.diagnostics
-    ):
+    if _should_fit_repair(result):
         return True
     if not can_split_duration:
         return False
@@ -583,14 +566,13 @@ def _delivery_feedback(result: DeliveryGateResult) -> List[str]:
 
 
 def _combine_cues(left: Dict, right: Dict) -> Dict:
-    combined = copy.deepcopy(left)
-    combined["end"] = right["end"]
-    combined["text"] = f"{left.get('text', '')}{right.get('text', '')}"
-    combined["source_words"] = copy.deepcopy(left.get("source_words", []))
-    combined["source_words"].extend(copy.deepcopy(right.get("source_words", [])))
-    combined["source_word_indices"] = list(left.get("source_word_indices", []))
-    combined["source_word_indices"].extend(right.get("source_word_indices", []))
-    return combined
+    return {
+        **left,
+        "end": right["end"],
+        "text": left["text"] + right["text"],
+        "source_words": left["source_words"] + right["source_words"],
+        "source_word_indices": left["source_word_indices"] + right["source_word_indices"],
+    }
 
 
 def _merge_adjacent_short_cues(
@@ -604,16 +586,9 @@ def _merge_adjacent_short_cues(
             merged.append(cue)
             continue
         previous = merged[-1]
-        try:
-            duration = float(cue["end"]) - float(cue["start"])
-            previous_duration = float(previous["end"]) - float(previous["start"])
-        except (KeyError, TypeError, ValueError):
-            merged.append(cue)
-            continue
-        if (
-            duration >= profile.warning_min_duration
-            and previous_duration >= profile.warning_min_duration
-        ):
+        duration = cue["end"] - cue["start"]
+        previous_duration = previous["end"] - previous["start"]
+        if min(duration, previous_duration) >= profile.warning_min_duration:
             merged.append(cue)
             continue
         combined = _combine_cues(previous, cue)
@@ -641,67 +616,83 @@ def _aligned_cues(
     if not isinstance(pieces, list) or not pieces:
         raise ValueError("Alignment returned no pieces.")
     cues: List[Dict] = []
-    previous_end = indices[0] - 1
-    consumed_text = ""
+    start = 0
     for piece in pieces:
         if not isinstance(piece, dict) or not isinstance(piece.get("text"), str):
             raise ValueError("Alignment returned an invalid target piece.")
-        piece_text = piece["text"]
-        if not piece_text:
+        if not piece["text"]:
             raise ValueError("Alignment returned an empty target piece.")
-        raw_end_index = piece.get("end_source_word_index")
-        if raw_end_index is None:
-            raw_end_index = piece.get("source_word_end_index")
-        if raw_end_index is None:
-            raw_end_index = piece.get("end_word_index")
-        if raw_end_index is None:
-            raw_end_index = piece.get("end_index")
-        if type(raw_end_index) is not int:
+        for key in ("end_source_word_index", "source_word_end_index", "end_word_index", "end_index"):
+            end = piece.get(key)
+            if end is not None:
+                break
+        if type(end) is not int:
             raise ValueError("Alignment Source Word ranges are not ordered.")
-        if raw_end_index in indices:
-            end_index = raw_end_index
-        elif 0 <= raw_end_index < len(indices):
-            end_index = indices[raw_end_index]
+        # _sentence_words guarantees contiguous indices. Prefer absolute indices
+        # over sentence-relative offsets when both interpretations are possible.
+        if indices[0] <= end <= indices[-1]:
+            end -= indices[0]
+        elif not 0 <= end < len(indices):
+            raise ValueError("Alignment Source Word ranges are outside the sentence.")
+        if end < start:
+            raise ValueError("Alignment Source Word ranges are not ordered.")
+        cue = _delivery_cue(sentence, piece["text"], words[start:end + 1], indices[start:end + 1])
+        if cues and (
+            math.isclose(cue["start"], cue["end"], abs_tol=1e-9)
+            or math.isclose(cues[-1]["start"], cues[-1]["end"], abs_tol=1e-9)
+        ):
+            cues[-1] = _combine_cues(cues[-1], cue)
         else:
-            raise ValueError("Alignment Source Word ranges are outside the sentence.")
-        if end_index <= previous_end:
-            raise ValueError("Alignment Source Word ranges are not ordered.")
-        start_position = previous_end + 1 - indices[0]
-        end_position = end_index - indices[0]
-        if start_position < 0 or end_position >= len(words) or end_position < start_position:
-            raise ValueError("Alignment Source Word ranges are outside the sentence.")
-        piece_indices = indices[start_position : end_position + 1]
-        if piece_indices != list(range(piece_indices[0], piece_indices[-1] + 1)):
-            raise ValueError("Alignment Source Word ranges are not continuous.")
-        cues.append(
-            _delivery_cue(
-                sentence,
-                piece_text,
-                words[start_position : end_position + 1],
-                piece_indices,
-            )
-        )
-        consumed_text += piece_text
-        previous_end = end_index
+            cues.append(cue)
+        start = end + 1
 
-    if previous_end != indices[-1] or consumed_text != text:
+    if start != len(words) or "".join(cue["text"] for cue in cues) != text:
         raise ValueError("Alignment must cover Source Words and concatenate exactly.")
+    return cues
 
-    merged_cues: List[Dict] = []
-    for cue in cues:
-        point_timed = math.isclose(cue["start"], cue["end"], abs_tol=1e-9)
-        previous_point_timed = bool(merged_cues) and math.isclose(
-            merged_cues[-1]["start"], merged_cues[-1]["end"], abs_tol=1e-9
+
+def _best_alignment(
+    sentence: Dict,
+    cue: Dict,
+    result: DeliveryGateResult,
+    profile: DeliveryProfile,
+    align: Callable[[Dict], Optional[List[Dict]]],
+) -> tuple[List[Dict], bool]:
+    """Return the best accepted pieces and whether they still exceed a limit."""
+    words = cue["source_words"]
+    feedback = _delivery_feedback(result)
+    best_score = None
+    best = None
+    for _ in range(2):
+        try:
+            pieces = align({
+                **sentence,
+                "text": cue["text"],
+                "_delivery_profile": profile,
+                "_delivery_feedback": feedback,
+            })
+            aligned = _aligned_cues(sentence, cue["text"], words, cue["source_word_indices"], pieces)
+            aligned = _merge_adjacent_short_cues(aligned, profile)
+            candidate = apply_delivery_profile(aligned, profile)
+            if candidate.blocked:
+                raise ValueError("alignment candidate has a Structural Defect")
+        except (TypeError, ValueError) as error:
+            feedback = [str(error)]
+            continue
+
+        unresolved = _has_alignment_repair_limit(
+            candidate, can_split_duration=len(words) > 1, profile=profile
         )
-        if merged_cues and (point_timed or previous_point_timed):
-            previous = merged_cues[-1]
-            previous["text"] += cue["text"]
-            previous["end"] = cue["end"]
-            previous["source_words"].extend(cue["source_words"])
-            previous["source_word_indices"].extend(cue["source_word_indices"])
-        else:
-            merged_cues.append(cue)
-    return merged_cues
+        score = delivery_candidate_score(candidate, profile)
+        if best_score is None or score < best_score:
+            best = aligned, unresolved
+            best_score = score
+        if not unresolved:
+            break
+        feedback = _delivery_feedback(candidate)
+    if best is None:
+        raise ValueError(feedback[0])
+    return best
 
 
 def build_delivery_cues(
@@ -751,137 +742,59 @@ def build_delivery_cues(
             )
             continue
         cue = _delivery_cue(sentence, text, words, indices)
-        initial_result = apply_delivery_profile([cue], profile)
-        accepted_text = text
-        fit_repair_attempted = False
-        fit_repair_succeeded = False
-        if _should_fit_repair(initial_result) and fit_repair is not None:
-            fit_repair_attempted = True
+        if fit_repair is None and align is None:
+            cues.append(cue)
+            continue
+
+        result = apply_delivery_profile([cue], profile)
+        fit_succeeded = None
+        if fit_repair is not None and _should_fit_repair(result):
+            fit_succeeded = False
             for _ in range(2):
-                repaired_text = fit_repair(
-                    {**sentence, "text": accepted_text},
-                    profile,
-                )
-                if not isinstance(repaired_text, str) or not repaired_text.strip():
+                repaired = fit_repair({**sentence, "text": text}, profile)
+                if not isinstance(repaired, str) or not repaired.strip():
                     continue
-                repaired_cue = _delivery_cue(sentence, repaired_text, words, indices)
-                if not apply_delivery_profile([repaired_cue], profile).blocked:
-                    accepted_text = repaired_text
-                    fit_repair_succeeded = True
+                candidate = {**cue, "text": repaired}
+                checked = apply_delivery_profile([candidate], profile)
+                if not checked.blocked:
+                    cue, result = candidate, checked
+                    fit_succeeded = True
                     break
 
-        cue = _delivery_cue(sentence, accepted_text, words, indices)
-        cue_result = apply_delivery_profile([cue], profile)
-        if (
-            _has_alignment_repair_limit(
-                cue_result,
-                can_split_duration=len(words) > 1,
-                profile=profile,
-            )
-            and align is not None
+        alignment_error = None
+        if align is not None and _has_alignment_repair_limit(
+            result, can_split_duration=len(words) > 1, profile=profile
         ):
-            best_cues: Optional[List[Dict]] = None
-            best_result: Optional[DeliveryGateResult] = None
-            last_feedback = _delivery_feedback(cue_result)
-            last_error = "alignment did not return an accepted candidate"
-            for _ in range(2):
-                try:
-                    aligned = _aligned_cues(
-                        sentence,
-                        accepted_text,
-                        words,
-                        indices,
-                        align(
-                            {
-                                **sentence,
-                                "text": accepted_text,
-                                "_delivery_profile": profile,
-                                "_delivery_feedback": last_feedback,
-                            }
-                        ),
-                    )
-                    aligned = _merge_adjacent_short_cues(aligned, profile)
-                    candidate_result = apply_delivery_profile(aligned, profile)
-                    if candidate_result.blocked:
-                        raise ValueError("alignment candidate has a Structural Defect")
-                except (TypeError, ValueError) as error:
-                    last_error = str(error)
-                    last_feedback = [last_error]
-                    continue
-                if (
-                    best_result is None
-                    or delivery_candidate_score(candidate_result, profile)
-                    < delivery_candidate_score(best_result, profile)
-                ):
-                    best_cues = aligned
-                    best_result = candidate_result
-                last_feedback = _delivery_feedback(candidate_result)
-                if not _has_alignment_repair_limit(
-                    candidate_result,
-                    can_split_duration=len(words) > 1,
-                    profile=profile,
-                ):
-                    break
-            if best_cues is not None:
-                cues.extend(best_cues)
-                if _has_alignment_repair_limit(
-                    best_result or cue_result,
-                    can_split_duration=len(words) > 1,
-                    profile=profile,
-                ):
-                    diagnostics.append(
-                        DeliveryDiagnostic(
-                            "Repair Limit",
-                            "alignment_unresolved",
-                            len(cues),
-                            "Best accepted Alignment candidate still exceeds a "
-                            "Delivery Profile limit",
-                            start=float(words[0]["start"]),
-                            end=float(words[-1]["end"]),
-                            outcome="candidate retained for Best-effort Delivery",
-                        )
-                    )
+            try:
+                aligned, unresolved = _best_alignment(sentence, cue, result, profile, align)
+            except ValueError as error:
+                alignment_error = str(error)
+            else:
+                cues.extend(aligned)
+                if unresolved:
+                    diagnostics.append(DeliveryDiagnostic(
+                        "Repair Limit", "alignment_unresolved", len(cues),
+                        "Best accepted Alignment candidate still exceeds a Delivery Profile limit",
+                        start=cue["start"], end=cue["end"],
+                        outcome="candidate retained for Best-effort Delivery",
+                    ))
                 continue
-            if fit_repair_attempted and not fit_repair_succeeded:
-                diagnostics.append(
-                    DeliveryDiagnostic(
-                        "Repair Limit",
-                        "fit_repair_failed",
-                        len(cues) + 1,
-                        "Fit Repair did not return a Translation-Gate-accepted sentence",
-                        start=float(words[0]["start"]),
-                        end=float(words[-1]["end"]),
-                        outcome="Alignment fallback also failed",
-                    )
-                )
-            diagnostics.append(
-                DeliveryDiagnostic(
-                    "Repair Limit",
-                    "alignment_failed",
-                    len(cues) + 1,
-                    last_error,
-                    start=float(words[0]["start"]),
-                    end=float(words[-1]["end"]),
-                    outcome=(
-                        "accepted Fit Repair retained"
-                        if fit_repair_succeeded
-                        else "full Translation Sentence retained"
-                    ),
-                )
-            )
-        if fit_repair_attempted and not fit_repair_succeeded and not align:
-            diagnostics.append(
-                DeliveryDiagnostic(
-                    "Repair Limit",
-                    "fit_repair_failed",
-                    len(cues) + 1,
-                    "Fit Repair did not return a Translation-Gate-accepted sentence",
-                    start=float(words[0]["start"]),
-                    end=float(words[-1]["end"]),
-                    outcome="full Translation Sentence retained",
-                )
-            )
+
         cues.append(cue)
+        retained = "full Translation Sentence retained"
+        if fit_succeeded is False:
+            diagnostics.append(DeliveryDiagnostic(
+                "Repair Limit", "fit_repair_failed", len(cues),
+                "Fit Repair did not return a Translation-Gate-accepted sentence",
+                start=cue["start"], end=cue["end"],
+                outcome="Alignment fallback also failed" if alignment_error is not None else retained,
+            ))
+        if alignment_error is not None:
+            diagnostics.append(DeliveryDiagnostic(
+                "Repair Limit", "alignment_failed", len(cues), alignment_error,
+                start=cue["start"], end=cue["end"],
+                outcome="accepted Fit Repair retained" if fit_succeeded else retained,
+            ))
 
     result = apply_delivery_profile(cues, profile)
     diagnostics.extend(result.diagnostics)

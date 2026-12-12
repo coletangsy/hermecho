@@ -475,6 +475,25 @@ class TestSentenceFirstDelivery(unittest.TestCase):
             any(diagnostic.severity == "Repair Limit" for diagnostic in result.diagnostics)
         )
 
+    def test_failed_fit_and_alignment_retain_the_sentence_and_report_both_failures(self) -> None:
+        sentence = {
+            "text": "甲乙" * 15,
+            "source_words": [{"word": "hi", "start": 4.0, "end": 5.0}],
+            "source_word_indices": [9],
+        }
+        fit = Mock(return_value=None)
+        align = Mock(side_effect=[ValueError("first attempt"), ValueError("second attempt")])
+        result = build_delivery_cues([sentence], fit_repair=fit, align=align)
+        self.assertEqual(fit.call_count, 2)
+        self.assertEqual(align.call_args.args[0]["_delivery_feedback"], ["first attempt"])
+        self.assertEqual(result.cues[0]["text"].replace("\n", ""), sentence["text"])
+        self.assertEqual(result.cues[0]["source_word_indices"], [9])
+        self.assertEqual(
+            [(d.code, d.cue_index, d.start, d.end) for d in result.diagnostics[:2]],
+            [("fit_repair_failed", 1, 4.0, 5.0), ("alignment_failed", 1, 4.0, 5.0)],
+        )
+        self.assertEqual(result.diagnostics[1].message, "second attempt")
+
     def test_short_alignment_piece_merges_when_the_combined_cue_is_usable(self) -> None:
         from hermecho.subtitles import DeliveryProfile
 
