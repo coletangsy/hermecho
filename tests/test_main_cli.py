@@ -48,6 +48,7 @@ class TestCliArguments(unittest.TestCase):
         config = cli.config_from_args(args)
 
         self.assertIsInstance(config, PipelineConfig)
+        self.assertEqual(config, PipelineConfig("clip.mp4", fonts_dir=args.fonts_dir))
         self.assertEqual(config.video_filename, "clip.mp4")
         self.assertEqual(config.model, "large")
         self.assertEqual(config.transcription_backend, "auto")
