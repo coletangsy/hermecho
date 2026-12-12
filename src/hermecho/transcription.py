@@ -291,9 +291,9 @@ def repair_mlx_word_timing(
             position += len(original)
     result.extend(_segments_from_words(words[position:]))
 
-    from .sentence_first import build_source_sentences
+    from .sentence_first import validate_source_words
 
-    build_source_sentences(result)
+    validate_source_words(result)
     audit["status"] = "complete"
     save_audit()
     return result

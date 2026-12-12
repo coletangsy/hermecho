@@ -136,11 +136,12 @@ def _is_source_grouping(record: Any) -> TypeGuard[Dict[str, Any]]:
         _is_stage_record(record, "accepted", "sentences")
         and isinstance(record["sentences"], list)
         and bool(record["sentences"])
-        and all(_is_source_sentence(sentence) for sentence in record["sentences"])
     ):
         return False
     next_index = 0
     for sentence in record["sentences"]:
+        if not _is_source_sentence(sentence):
+            return False
         indices = sentence["source_word_indices"]
         if indices[0] != next_index:
             return False
@@ -186,7 +187,7 @@ def _is_checkpoint_state(value: Any) -> bool:
 
 
 class CheckpointStore:
-    """Keep one current, validated checkpoint set for one video."""
+    """Validate records on file load and before saving, and return independent copies."""
 
     def __init__(self, path: str) -> None:
         self.path = path
@@ -230,7 +231,7 @@ class CheckpointStore:
         self, fingerprint: str, *, require_words: bool = False,
     ) -> Optional[List[Dict]]:
         record = self._state.get("transcription")
-        if not _is_complete_transcription(record) or record["fingerprint"] != fingerprint:
+        if record is None or record["fingerprint"] != fingerprint:
             return None
         if require_words and not _has_complete_source_words(record["segments"]):
             return None
@@ -253,7 +254,7 @@ class CheckpointStore:
     def load_source_sentences(self, fingerprint: str) -> Optional[List[Dict]]:
         """Load a matching, fully validated Source Sentence grouping."""
         record = self._state.get("source_grouping")
-        if not _is_source_grouping(record) or record["fingerprint"] != fingerprint:
+        if record is None or record["fingerprint"] != fingerprint:
             return None
         return copy.deepcopy(record["sentences"])
 
@@ -275,7 +276,7 @@ class CheckpointStore:
     def discard_stale_translation(self, fingerprint: str) -> None:
         """Drop translation chunks that cannot belong to this stage input."""
         translation = self._state.get("translation")
-        if not isinstance(translation, dict) or translation.get("fingerprint") == fingerprint:
+        if translation is None or translation["fingerprint"] == fingerprint:
             return
         state = self._state.copy()
         del state["translation"]
@@ -289,13 +290,10 @@ class CheckpointStore:
         expected_ids: Sequence[str],
     ) -> Optional[Dict[str, str]]:
         translation = self._state.get("translation")
-        if (
-            not isinstance(translation, dict)
-            or translation.get("fingerprint") != translation_fingerprint
-        ):
+        if translation is None or translation["fingerprint"] != translation_fingerprint:
             return None
-        chunk = translation.get("chunks", {}).get(str(chunk_index))
-        if not _is_accepted_chunk(chunk) or chunk["fingerprint"] != chunk_fingerprint:
+        chunk = translation["chunks"].get(str(chunk_index))
+        if chunk is None or chunk["fingerprint"] != chunk_fingerprint:
             return None
         expected_id_set = set(expected_ids)
         translations = chunk["translations"]

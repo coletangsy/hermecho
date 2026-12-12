@@ -28,6 +28,7 @@ from .sentence_first import (
     SentenceFirstError,
     build_source_sentences,
     diagnose_source_word_timing,
+    validate_source_words,
 )
 from .transcription import (
     repair_mlx_word_timing,
@@ -353,14 +354,14 @@ def _transcribe(
 def _group_sentences(
     segments: list[dict], transcription_key: str, store: CheckpointStore, force: bool
 ) -> list[dict]:
-    # Check the actual Source Words even when a saved grouping matches.
-    sentences = build_source_sentences(segments)
     key = fingerprint_data({"transcription": transcription_key, "grouping_rules": GROUPING_POLICY})
     if not force:
         cached = store.load_source_sentences(key)
         if cached is not None:
+            validate_source_words(segments)
             print("Reusing completed Source Sentence grouping checkpoint.")
             return cached
+    sentences = build_source_sentences(segments)
     try:
         store.save_source_sentences(key, sentences)
     except ValueError as error:

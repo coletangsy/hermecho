@@ -190,15 +190,6 @@ class TestPipelineOrchestration(unittest.TestCase):
                 "words": [{"word": "하세요.", "start": 0.45, "end": 0.8}],
             },
         ]
-        translated = [
-            {
-                "start": 0.0,
-                "end": 0.8,
-                "text": "你好。",
-                "source_words": [word for segment in source_segments for word in segment["words"]],
-                "source_word_indices": [0, 1],
-            }
-        ]
         output_dir = tempfile.mkdtemp()
         config = PipelineConfig(
             video_filename="clip.mp4",
@@ -225,13 +216,25 @@ class TestPipelineOrchestration(unittest.TestCase):
                         ]
                     },
                 ) as review, \
-                patch("hermecho.pipeline.translate_segments", side_effect=lambda sentences, **kwargs: [{**cue, "text": "你好。"} for cue in sentences]), \
+                patch("hermecho.pipeline.translate_segments", side_effect=lambda sentences, **kwargs: [{**cue, "text": "你好。"} for cue in sentences]) as translate, \
                 patch("hermecho.pipeline.load_reference_material", return_value=""), \
                 patch("hermecho.pipeline.load_locked_terms", return_value={}), \
                 patch("hermecho.pipeline.is_portrait_video", return_value=False), \
                 patch("hermecho.pipeline.generate_srt"):
                 cli.process_video(config)
                 cli.process_video(config)
+                self.assertEqual(translate.call_count, 2)
+
+                # A valid saved grouping must not hide broken transcription evidence.
+                path = os.path.join(output_dir, "clip", ".hermecho-checkpoint.json")
+                with open(path, encoding="utf-8") as handle:
+                    checkpoint = json.load(handle)
+                self.assertEqual(checkpoint["source_grouping"]["status"], "accepted")
+                del checkpoint["transcription"]["segments"][0]["words"]
+                with open(path, "w", encoding="utf-8") as handle:
+                    json.dump(checkpoint, handle)
+                cli.process_video(config)
+                self.assertEqual(translate.call_count, 2)
         finally:
             for path in audio_paths:
                 if os.path.exists(path):

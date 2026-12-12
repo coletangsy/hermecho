@@ -121,6 +121,12 @@ def _word_entries(segments: List[Dict]) -> Iterator[Dict[str, Any]]:
             }
 
 
+def validate_source_words(segments: List[Dict]) -> None:
+    """Check word evidence without rebuilding a previously accepted grouping."""
+    for _ in _word_entries(segments):
+        pass
+
+
 def _ends_with_terminal_punctuation(entry: Dict[str, Any]) -> bool:
     last_in_segment = entry["word_index"] + 1 == entry["segment_word_count"]
     return entry["word"]["word"].rstrip()[-1] in TERMINAL_PUNCTUATION or (

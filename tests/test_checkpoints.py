@@ -7,6 +7,26 @@ from hermecho.checkpoints import CheckpointStore
 
 
 class TestCheckpointStore(unittest.TestCase):
+    def test_checkpoint_records_are_isolated_from_saved_inputs_and_loaded_copies(self) -> None:
+        word = {"word": "hello", "start": 0.0, "end": 1.0}
+        segment = {"start": 0.0, "end": 1.0, "text": "hello", "words": [word]}
+        sentence = {**segment, "source_words": [word], "source_word_indices": [0]}
+        with tempfile.TemporaryDirectory() as root:
+            store = CheckpointStore(os.path.join(root, "checkpoint.json"))
+            store.save_transcription("audio", [segment])
+            store.save_source_sentences("group", [sentence])
+            store.save_accepted_translation_chunk("translation", 0, "chunk", {"0": "你好"})
+            word["word"] = "changed"
+            store.load_transcription("audio")[0]["words"].clear()
+            store.load_source_sentences("group")[0]["source_words"].clear()
+            store.load_accepted_translation_chunk("translation", 0, "chunk", ["0"]).clear()
+
+            self.assertEqual(store.load_transcription("audio")[0]["words"][0]["word"], "hello")
+            self.assertEqual(store.load_source_sentences("group")[0]["source_words"][0]["word"], "hello")
+            self.assertEqual(
+                store.load_accepted_translation_chunk("translation", 0, "chunk", ["0"]), {"0": "你好"}
+            )
+
     def test_remote_transcription_requires_complete_ordered_words(self) -> None:
         valid = [{"start": 0.0, "end": 1.0, "text": "hello.",
                   "words": [{"word": "hello.", "start": 0.0, "end": 1.0}]}]
