@@ -109,28 +109,11 @@ def _process_video(config: PipelineConfig) -> None:
         config.model,
         comparison_evidence_dir,
     )
-    if transcription_backend == "mlx":
-        error = validate_mlx_backend(config.model)
-        if error:
-            print(f"Error: {error}")
-            emit_progress("transcription", "error", error)
-            return
-    if transcription_backend == "openrouter":
-        if not os.getenv("OPENROUTER_API_KEY", "").strip():
-            error = "OPENROUTER_API_KEY is required for OpenRouter transcription."
-            print(f"Error: {error}")
-            emit_progress("transcription", "error", error)
-            return
-        if not config.transcription_model.strip():
-            error = "--transcription-model must be a nonempty OpenRouter model slug."
-            print(f"Error: {error}")
-            emit_progress("transcription", "error", error)
-            return
-        if not math.isfinite(config.temperature) or not 0 <= config.temperature <= 1:
-            error = "OpenRouter transcription temperature must be a finite number between 0 and 1."
-            print(f"Error: {error}")
-            emit_progress("transcription", "error", error)
-            return
+    error = _transcription_error(config, transcription_backend)
+    if error:
+        print(f"Error: {error}")
+        emit_progress("transcription", "error", error)
+        return
 
     total_stages = 3 if config.transcribe_only else 4
     if not config.transcribe_only and not config.srt_only:
@@ -162,106 +145,15 @@ def _process_video(config: PipelineConfig) -> None:
     try:
         next_stage("Transcribing Audio")
         emit_progress("transcription", "running", "Transcribing audio")
-        transcription_inputs = {
-            "audio": fingerprint_file(audio_path),
-            "backend": transcription_backend,
-            "language": config.language,
-            "model": config.transcription_model if transcription_backend == "openrouter" else config.model,
-            "temperature": config.temperature,
-        }
-        if transcription_backend == "openrouter":
-            transcription_inputs["rules"] = TRANSCRIPTION_ASSEMBLY_RULES
-        transcription_fingerprint = fingerprint_data(transcription_inputs)
-        transcription_segments = (
-            None
-            if config.force
-            else checkpoint_store.load_transcription(
-                transcription_fingerprint,
-                require_words=transcription_backend == "openrouter",
-            )
-        )
-        if transcription_segments is None:
-            remote_options = {}
-            if transcription_backend == "openrouter":
-                os.makedirs(output_dir, exist_ok=True)
-                remote_options = {
-                    "transcription_model": config.transcription_model,
-                    "checkpoint_path": os.path.join(output_dir, ".openrouter-transcription.json"),
-                    "force": config.force,
-                }
-            try:
-                transcription_segments = transcribe_audio(
-                    audio_path,
-                    model=config.model,
-                    language=config.language,
-                    temperature=config.temperature,
-                    backend=transcription_backend,
-                    **remote_options,
-                )
-            except OpenRouterRequestError as error:
-                print(f"OpenRouter request failed: {error}")
-                print("Re-transcribing the entire audio with local Whisper; remote chunks are not mixed into the Source Transcript.")
-                emit_progress("transcription", "running", "Falling back to local Whisper for the entire audio")
-                transcription_inputs.update(backend="whisper", model=config.model)
-                transcription_backend = "whisper"
-                transcription_inputs.pop("rules", None)
-                transcription_fingerprint = fingerprint_data(transcription_inputs)
-                transcription_segments = (
-                    None if config.force else checkpoint_store.load_transcription(transcription_fingerprint)
-                )
-                if transcription_segments is None:
-                    transcription_segments = transcribe_audio(
-                        audio_path, model=config.model, language=config.language,
-                        temperature=config.temperature, backend="whisper",
-                    )
-            except RuntimeError as error:
-                print(f"Audio transcription blocked: {error}")
-                emit_progress("transcription", "error", str(error))
-                return
-            if not transcription_segments:
-                emit_progress("transcription", "error", "Audio transcription failed")
-                return
-            try:
-                checkpoint_store.save_transcription(
-                    transcription_fingerprint,
-                    transcription_segments,
-                    require_words=transcription_backend == "openrouter",
-                )
-            except ValueError as error:
-                print(f"Audio transcription checkpoint blocked: {error}")
-                emit_progress("transcription", "error", str(error))
-                return
-        else:
-            print("Reusing completed transcription checkpoint.")
-        if transcription_backend == "mlx" and not config.transcribe_only:
-            try:
-                repaired = repair_mlx_word_timing(
-                    audio_path, transcription_segments, config.model, config.language,
-                    config.temperature,
-                    audit_path=os.path.join(output_dir, ".mlx-timing-repairs.json"),
-                )
-                if repaired is not transcription_segments:
-                    checkpoint_store.save_transcription(
-                        transcription_fingerprint, repaired,
-                    )
-                    transcription_segments = repaired
-            except (RuntimeError, ValueError, OSError) as error:
-                print(f"MLX timing recovery blocked: {error}")
-                emit_progress("transcription", "error", str(error))
-                return
+        result = _transcribe(config, transcription_backend, audio_path, checkpoint_store)
+        if result is None:
+            return
+        transcription_segments, transcription_fingerprint = result
         emit_progress(
-            "transcription",
-            "complete",
-            "Audio transcribed",
-            current=len(transcription_segments),
-            total=len(transcription_segments),
-            pct=100,
+            "transcription", "complete", "Audio transcribed",
+            current=len(transcription_segments), total=len(transcription_segments), pct=100,
         )
-
-        _print_segments(
-            f"Original Transcription ({config.language or 'auto'})",
-            transcription_segments,
-        )
+        _print_segments(f"Original Transcription ({config.language or 'auto'})", transcription_segments)
 
         if config.transcribe_only:
             transcript = [
@@ -371,6 +263,91 @@ def _process_source_srt(config: PipelineConfig) -> None:
     if not config.srt_only:
         _burn_translation(config, video_path, base, cues, duration)
     emit_progress("completion", "complete", "Hermecho pipeline completed", pct=100)
+
+
+def _transcription_error(config: PipelineConfig, backend: str) -> Optional[str]:
+    if backend == "mlx":
+        return validate_mlx_backend(config.model)
+    if backend == "openrouter":
+        if not os.getenv("OPENROUTER_API_KEY", "").strip():
+            return "OPENROUTER_API_KEY is required for OpenRouter transcription."
+        if not config.transcription_model.strip():
+            return "--transcription-model must be a nonempty OpenRouter model slug."
+        if not math.isfinite(config.temperature) or not 0 <= config.temperature <= 1:
+            return "OpenRouter transcription temperature must be a finite number between 0 and 1."
+    return None
+
+
+def _transcribe(
+    config: PipelineConfig, backend: str, audio_path: str, store: CheckpointStore
+) -> Optional[tuple[list[dict], str]]:
+    """Return one backend's complete transcript and the key for downstream grouping."""
+    output_dir = os.path.dirname(store.path)
+    options: dict[str, Any] = {
+        "model": config.model, "language": config.language, "temperature": config.temperature,
+    }
+    inputs = {"audio": fingerprint_file(audio_path), **options}
+    remote = backend == "openrouter"
+    if remote:
+        key = fingerprint_data({
+            **inputs, "backend": backend, "model": config.transcription_model,
+            "rules": TRANSCRIPTION_ASSEMBLY_RULES,
+        })
+    else:
+        key = fingerprint_data({**inputs, "backend": backend})
+
+    segments = None if config.force else store.load_transcription(key, require_words=remote)
+    if segments is not None:
+        print("Reusing completed transcription checkpoint.")
+    else:
+        remote_options: dict[str, Any] = {}
+        if remote:
+            os.makedirs(output_dir, exist_ok=True)
+            remote_options = {
+                "transcription_model": config.transcription_model,
+                "checkpoint_path": os.path.join(output_dir, ".openrouter-transcription.json"),
+                "force": config.force,
+            }
+        try:
+            segments = transcribe_audio(audio_path, backend=backend, **options, **remote_options)
+        except OpenRouterRequestError as error:
+            print(f"OpenRouter request failed: {error}")
+            print("Re-transcribing the entire audio with local Whisper; remote chunks are not mixed into the Source Transcript.")
+            emit_progress("transcription", "running", "Falling back to local Whisper for the entire audio")
+            backend = "whisper"
+            key = fingerprint_data({**inputs, "backend": backend})
+            segments = None if config.force else store.load_transcription(key)
+            if segments is None:
+                segments = transcribe_audio(audio_path, backend=backend, **options)
+        except RuntimeError as error:
+            print(f"Audio transcription blocked: {error}")
+            emit_progress("transcription", "error", str(error))
+            return None
+
+        if not segments:
+            emit_progress("transcription", "error", "Audio transcription failed")
+            return None
+        try:
+            store.save_transcription(key, segments, require_words=backend == "openrouter")
+        except ValueError as error:
+            print(f"Audio transcription checkpoint blocked: {error}")
+            emit_progress("transcription", "error", str(error))
+            return None
+
+    if backend == "mlx" and not config.transcribe_only:
+        try:
+            repaired = repair_mlx_word_timing(
+                audio_path, segments, config.model, config.language, config.temperature,
+                audit_path=os.path.join(output_dir, ".mlx-timing-repairs.json"),
+            )
+            if repaired is not segments:
+                store.save_transcription(key, repaired)
+                segments = repaired
+        except (RuntimeError, ValueError, OSError) as error:
+            print(f"MLX timing recovery blocked: {error}")
+            emit_progress("transcription", "error", str(error))
+            return None
+    return segments, key
 
 
 def _group_sentences(
