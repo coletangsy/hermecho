@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import tempfile
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, TypeGuard
 
 from .utils import has_contiguous_word_indices, is_finite_number, source_content_signature
 
@@ -51,7 +51,7 @@ def _is_stage_record(record: Any, status: str, payload: str) -> bool:
     )
 
 
-def _is_complete_transcription(record: Any) -> bool:
+def _is_complete_transcription(record: Any) -> TypeGuard[Dict[str, Any]]:
     return (
         _is_stage_record(record, "complete", "segments")
         and isinstance(record["segments"], list)
@@ -74,10 +74,9 @@ def _has_complete_source_words(segments: List[Dict]) -> bool:
     """Require ordered word evidence covering every cached transcript segment."""
     previous_end = 0.0
     for segment in segments:
-        words = segment.get("words")
-        if not _matches_source_words(segment, words) or words[0]["start"] < previous_end:
+        if not _matches_source_words(segment, segment.get("words")) or segment["start"] < previous_end:
             return False
-        previous_end = words[-1]["end"]
+        previous_end = segment["end"]
     return True
 
 
@@ -132,7 +131,7 @@ def _matches_source_words(segment: Dict, words: Any) -> bool:
     return bool(expected) and source_content_signature(segment["text"]) == expected
 
 
-def _is_source_grouping(record: Any) -> bool:
+def _is_source_grouping(record: Any) -> TypeGuard[Dict[str, Any]]:
     if not (
         _is_stage_record(record, "accepted", "sentences")
         and isinstance(record["sentences"], list)

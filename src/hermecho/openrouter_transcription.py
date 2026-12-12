@@ -291,10 +291,13 @@ def _response_words(response: dict[str, Any], duration: float) -> tuple[str, lis
 def _request_totals(records: list[dict[str, Any]]) -> tuple[float | None, float | None]:
     """A missing or invalid measurement makes that total unknown."""
     def total(field: str) -> float | None:
-        values = [record.get(field) for record in records]
-        if not values or not all(is_finite_number(value) and value >= 0 for value in values):
-            return None
-        return sum(float(value) for value in values)
+        values = []
+        for record in records:
+            value = record.get(field)
+            if not is_finite_number(value) or value < 0:
+                return None
+            values.append(float(value))
+        return sum(values) if values else None
 
     elapsed = total("elapsed_seconds")
     return total("cost_usd"), round(elapsed, 3) if elapsed is not None else None

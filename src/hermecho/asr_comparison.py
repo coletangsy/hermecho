@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Optional, Sequence, TypeGuard
 
 from .utils import is_finite_number
 
@@ -106,7 +106,9 @@ def _manifest_allows_mlx(manifest: dict[str, Any], directory: Path, model: str) 
     shared = manifest.get("shared")
     baseline = manifest.get("baseline")
     candidate = manifest.get("candidate")
-    if not all(isinstance(value, dict) for value in (media_range, shared, baseline, candidate)):
+    if not isinstance(media_range, dict) or not isinstance(shared, dict):
+        return False
+    if not isinstance(baseline, dict) or not isinstance(candidate, dict):
         return False
 
     source = media_range.get("source")
@@ -184,7 +186,7 @@ def _shared_options_are_valid(shared: dict[str, Any], model: str) -> bool:
     )
 
 
-def _subtitle_style_is_valid(style: Any) -> bool:
+def _subtitle_style_is_valid(style: Any) -> TypeGuard[dict[str, Any]]:
     if not isinstance(style, dict):
         return False
     return (

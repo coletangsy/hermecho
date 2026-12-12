@@ -382,7 +382,7 @@ def apply_delivery_profile(
         previous_end = max(previous_end, end) if previous_end is not None else end
 
         cue = segment.copy()
-        cue["text"] = _wrap_delivery_text(text, profile)
+        cue["text"] = _wrap_delivery_text(segment["text"], profile)
         cues.append(cue)
         duration = end - start
         cells = visual_cell_count(cue["text"])

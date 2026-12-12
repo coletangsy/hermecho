@@ -163,14 +163,15 @@ def _transcribe_with_mlx(
     mlx_model = _mlx_model_path(model)
 
     print(f"Loading MLX Whisper model from {mlx_model}...")
-    clip_options = {"clip_timestamps": clip_timestamps} if clip_timestamps is not None else {}
+    options: Dict[str, Any] = _WHISPER_OPTIONS.copy()
+    if clip_timestamps is not None:
+        options["clip_timestamps"] = clip_timestamps
     result = mlx_whisper.transcribe(  # type: ignore
         audio_path,
         path_or_hf_repo=mlx_model,
         language=language,
         temperature=temperature,
-        **_WHISPER_OPTIONS,
-        **clip_options,
+        **options,
     )
     detected_language, segments = _normalise_mlx_result(result)
     if not segments:
@@ -339,7 +340,7 @@ def transcribe_audio(
         whisper_model = whisper.load_model(model)
 
         print(f"Transcribing audio locally (language: {language or 'auto'})...")
-        result = whisper_model.transcribe(  # type: ignore
+        result: Dict[str, Any] = whisper_model.transcribe(
             audio_path,
             language=language,
             fp16=False,
