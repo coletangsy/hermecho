@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import copy
 import math
-import unicodedata
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
@@ -15,6 +14,7 @@ from .subtitles import (
     apply_delivery_profile,
     delivery_candidate_score,
 )
+from .utils import has_contiguous_word_indices, source_content_signature
 
 
 TERMINAL_PUNCTUATION = frozenset("。！？!?；;…．.")
@@ -216,19 +216,9 @@ def _assemble_source_text(words: Sequence[Dict]) -> str:
     return text.strip()
 
 
-def _source_content_signature(text: str) -> str:
-    """Remove presentation spacing and punctuation for Source Word validation."""
-    return "".join(
-        character
-        for character in text
-        if not character.isspace()
-        and not unicodedata.category(character).startswith("P")
-    )
-
-
 def _source_text_matches_words(text: str, words: Sequence[Dict]) -> bool:
-    expected = _source_content_signature(_assemble_source_text(words))
-    actual = _source_content_signature(text)
+    expected = source_content_signature(_assemble_source_text(words))
+    actual = source_content_signature(text)
     return bool(expected) and actual == expected
 
 
@@ -546,9 +536,7 @@ def _sentence_words(sentence: Dict, sentence_index: int) -> tuple[List[Dict], Li
         raise SentenceFirstError(
             f"Source Sentence {sentence_index} has invalid Source Word coverage."
         )
-    if any(type(index) is not int or index < 0 for index in indices) or any(
-        right != left + 1 for left, right in zip(indices, indices[1:])
-    ):
+    if not has_contiguous_word_indices(indices):
         raise SentenceFirstError(
             f"Source Sentence {sentence_index} has non-continuous Source Word coverage."
         )

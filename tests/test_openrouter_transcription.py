@@ -14,6 +14,7 @@ from hermecho.openrouter_transcription import (
     _chunk_specs,
     _request_transcription,
     _response_words,
+    _splice_boundary_words,
     _words_for_output,
     transcribe_openrouter,
 )
@@ -60,6 +61,18 @@ class TestOpenRouterTranscription(unittest.TestCase):
         words = _words_for_output([(specs[0], {"words": left}),
                                    (specs[1], {"words": right})], 120.0)
         self.assertEqual(words, left)
+
+    def test_punctuation_can_overlap_but_cannot_anchor_a_repair(self) -> None:
+        specs = _chunk_specs(120.0)
+        punctuation = _words(("...", 59.7, 59.8))
+        self.assertEqual(_words_for_output([
+            (specs[0], {"words": punctuation}),
+            (specs[1], {"words": _words(("…", 0.7, 0.8))}),
+        ], 120.0), punctuation)
+        left = _words(("hi", 55, 56), ("...", 56, 57), ("end", 57, 58))
+        right = _words(("a", 62, 63), ("b", 63, 64), ("c", 64, 65))
+        with self.assertRaisesRegex(RuntimeError, "no matching word/time anchors"):
+            _splice_boundary_words(left, right, left + right, 60.0)
 
     def test_conflicting_overlap_evidence_blocks_instead_of_guessing(self) -> None:
         specs = _chunk_specs(120.0)

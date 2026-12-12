@@ -2,8 +2,34 @@
 This module contains utility functions for the video translator.
 """
 import json
+import math
 import os
-from typing import Any, Dict, List, Optional, Tuple
+import unicodedata
+from typing import Any, Dict, List, Optional, Tuple, TypeGuard
+
+
+def is_finite_number(value: Any) -> TypeGuard[int | float]:
+    """Reject booleans and numbers outside the finite floating-point range."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def source_content_signature(text: str) -> str:
+    """Ignore presentation spacing and punctuation when comparing Source Words."""
+    return "".join(
+        character for character in text
+        if not character.isspace() and not unicodedata.category(character).startswith("P")
+    )
+
+
+def has_contiguous_word_indices(indices: list) -> bool:
+    return all(type(index) is int and index >= 0 for index in indices) and all(
+        right == left + 1 for left, right in zip(indices, indices[1:])
+    )
 
 
 class _JSONObject(dict):

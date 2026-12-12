@@ -14,13 +14,9 @@ from typing import Any, Callable, Optional
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from .checkpoints import (
-    _is_finite_number as _finite_float,
-    _source_content_signature as _content_signature,
-    fingerprint_data as _fingerprint,
-    fingerprint_file,
-)
+from .checkpoints import fingerprint_data as _fingerprint, fingerprint_file
 from .progress import emit_progress
+from .utils import is_finite_number, source_content_signature
 from .video_processing import _ffprobe_duration, extract_audio_window as _extract_audio
 
 TRANSCRIPTION_URL = "https://openrouter.ai/api/v1/audio/transcriptions"
@@ -221,7 +217,7 @@ def _request_transcription(
     cost: float | None = None
     if isinstance(usage, dict):
         raw_cost = usage.get("cost")
-        if _finite_float(raw_cost) and float(raw_cost) >= 0:
+        if is_finite_number(raw_cost) and float(raw_cost) >= 0:
             cost = float(raw_cost)
     actual_model = _actual_text_value(body.get("model")) or response_model
     actual_provider = _actual_provider_value(body.get("provider")) or response_provider
@@ -286,7 +282,8 @@ def _response_words(response: dict[str, Any], duration: float) -> tuple[str, lis
             "OpenRouter response has word timestamps beyond the chunk duration."
         )
     word_text = "".join(word["word"] for word in words)
-    if not _content_signature(text) or _content_signature(text) != _content_signature(word_text):
+    signature = source_content_signature(text)
+    if not signature or signature != source_content_signature(word_text):
         raise RuntimeError("OpenRouter response text is not fully covered by its word timestamps.")
     return text, words
 
@@ -295,7 +292,7 @@ def _request_totals(records: list[dict[str, Any]]) -> tuple[float | None, float 
     """A missing or invalid measurement makes that total unknown."""
     def total(field: str) -> float | None:
         values = [record.get(field) for record in records]
-        if not values or not all(_finite_float(value) and value >= 0 for value in values):
+        if not values or not all(is_finite_number(value) and value >= 0 for value in values):
             return None
         return sum(float(value) for value in values)
 
@@ -609,7 +606,7 @@ def _validate_cached_words(words: Any, duration: float, text: Any) -> bool:
         return False
     if any(word["end"] > duration for word in words):
         return False
-    return _content_signature(text) == _content_signature("".join(word["word"] for word in words))
+    return source_content_signature(text) == source_content_signature("".join(word["word"] for word in words))
 
 
 def _chunk_specs(duration: float) -> list[dict[str, float]]:
@@ -710,6 +707,19 @@ def _cached_chunk(
     return record
 
 
+def _overlap_matches(first: dict, second: dict, *, anchor: bool = False) -> bool:
+    if not (
+        abs(first["start"] - second["start"]) <= OVERLAP_TIMESTAMP_TOLERANCE
+        and abs(first["end"] - second["end"]) <= OVERLAP_TIMESTAMP_TOLERANCE
+    ):
+        return False
+    # Punctuation alone can agree in an overlap but cannot anchor a repair.
+    text = source_content_signature(first["word"])
+    if anchor and not text:
+        return False
+    return text.casefold() == source_content_signature(second["word"]).casefold()
+
+
 def _words_for_output(
     chunks: list[tuple[dict[str, float], dict[str, Any]]],
     duration: float,
@@ -737,10 +747,7 @@ def _words_for_output(
             left = [word for word in kept if in_overlap(word)]
             right = [word for word in absolute_words if in_overlap(word)]
             if len(left) != len(right) or any(
-                _content_signature(first["word"]).casefold()
-                != _content_signature(second["word"]).casefold()
-                or abs(first["start"] - second["start"]) > OVERLAP_TIMESTAMP_TOLERANCE
-                or abs(first["end"] - second["end"]) > OVERLAP_TIMESTAMP_TOLERANCE
+                not _overlap_matches(first, second)
                 for first, second in zip(left, right)
             ):
                 if boundary_resolver is not None:
@@ -774,14 +781,6 @@ def _splice_boundary_words(
     The middle comes from one new audio response. No conflicting words or
     timestamps are guessed, interpolated, or copied into that response.
     """
-    def matches(first, second):
-        return bool(_content_signature(first["word"])) and (
-            _content_signature(first["word"]).casefold()
-            == _content_signature(second["word"]).casefold()
-            and abs(first["start"] - second["start"]) <= OVERLAP_TIMESTAMP_TOLERANCE
-            and abs(first["end"] - second["end"]) <= OVERLAP_TIMESTAMP_TOLERANCE
-        )
-
     def anchors(original, side):
         found = []
         for i in range(len(original) - 2):
@@ -790,7 +789,7 @@ def _splice_boundary_words(
             if side == "right" and original[i]["start"] < boundary + OVERLAP_SECONDS:
                 continue
             for j in range(len(bridge) - 2):
-                if all(matches(original[i + k], bridge[j + k]) for k in range(3)):
+                if all(_overlap_matches(original[i + k], bridge[j + k], anchor=True) for k in range(3)):
                     found.append((i, j))
         return found
 
@@ -860,7 +859,7 @@ def transcribe_openrouter(
         raise RuntimeError("OpenRouter transcription model must be a nonempty string.")
     if language is not None and not isinstance(language, str):
         raise RuntimeError("OpenRouter transcription language must be a string or None.")
-    if not _finite_float(temperature) or not 0 <= float(temperature) <= 1:
+    if not is_finite_number(temperature) or not 0 <= float(temperature) <= 1:
         raise RuntimeError("OpenRouter transcription temperature must be finite and between 0 and 1.")
     api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
     if not api_key:
@@ -871,7 +870,7 @@ def transcribe_openrouter(
         duration = _ffprobe_duration(source_path)
     except (OSError, ValueError, TypeError, subprocess.CalledProcessError) as error:
         raise RuntimeError(f"Unable to probe transcription audio: {source_path}") from error
-    if not _finite_float(duration) or float(duration) <= 0:
+    if not is_finite_number(duration) or float(duration) <= 0:
         raise RuntimeError(f"Unable to determine a positive transcription duration: {source_path}")
 
     audio_hash = _audio_fingerprint(source_path)

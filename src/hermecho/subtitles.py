@@ -6,6 +6,8 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from .utils import has_contiguous_word_indices
+
 PORTRAIT_SUBTITLE_PUNCTUATION = frozenset("，。！？；：、")
 DELIVERY_BREAK_PUNCTUATION = PORTRAIT_SUBTITLE_PUNCTUATION | frozenset(",.!?;:")
 HALF_WIDTH_WORD_CONNECTORS = frozenset("_-'./:@?&=%+#~’")
@@ -172,8 +174,7 @@ def _source_word_error(segment: Dict) -> Optional[Tuple[str, str]]:
     if indices is not None and not (
         isinstance(indices, list)
         and len(indices) == len(words)
-        and all(type(index) is int and index >= 0 for index in indices)
-        and all(right == left + 1 for left, right in zip(indices, indices[1:]))
+        and has_contiguous_word_indices(indices)
     ):
         return "invalid_source_coverage", "Source Word indices must cover one continuous range"
     return None

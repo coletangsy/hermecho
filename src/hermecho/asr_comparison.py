@@ -15,7 +15,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from .checkpoints import _is_finite_number
+from .utils import is_finite_number
 
 
 BASELINE_BACKEND = "whisper"
@@ -149,7 +149,7 @@ def _shared_options_are_valid(shared: dict[str, Any], model: str) -> bool:
         or not isinstance(shared.get("machine"), dict)
         or not isinstance(shared.get("runtime_versions"), dict)
         or not _optional_text(language)
-        or not _is_finite_number(temperature)
+        or not is_finite_number(temperature)
         or not _optional_text(shared["prompt"])
         or not isinstance(references, dict)
         or not all(
@@ -610,7 +610,7 @@ def _one_artifact(run_dir: Path, pattern: str) -> Path:
 def _has_metrics(record: dict[str, Any]) -> bool:
     for key in ("transcription_seconds", "end_to_end_seconds", "peak_memory_bytes"):
         value = record.get(key)
-        if not _is_finite_number(value) or value < 0:
+        if not is_finite_number(value) or value < 0:
             return False
     return True
 

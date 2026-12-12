@@ -4,11 +4,11 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import math
 import os
 import tempfile
-import unicodedata
-from typing import Any, Dict, List, Optional, Sequence, TypeGuard
+from typing import Any, Dict, List, Optional, Sequence
+
+from .utils import has_contiguous_word_indices, is_finite_number, source_content_signature
 
 
 CHECKPOINT_VERSION = 1
@@ -60,21 +60,12 @@ def _is_complete_transcription(record: Any) -> bool:
     )
 
 
-def _is_finite_number(value: Any) -> TypeGuard[int | float]:
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        return False
-    try:
-        return math.isfinite(value)
-    except OverflowError:
-        return False
-
-
 def _is_transcription_segment(segment: Any) -> bool:
     return (
         isinstance(segment, dict)
         and isinstance(segment.get("text"), str)
-        and _is_finite_number(segment.get("start"))
-        and _is_finite_number(segment.get("end"))
+        and is_finite_number(segment.get("start"))
+        and is_finite_number(segment.get("end"))
         and segment["start"] <= segment["end"]
     )
 
@@ -104,15 +95,6 @@ def _is_accepted_chunk(record: Any) -> bool:
     )
 
 
-def _source_content_signature(value: str) -> str:
-    return "".join(
-        character
-        for character in value
-        if not character.isspace()
-        and not unicodedata.category(character).startswith("P")
-    )
-
-
 def _is_source_sentence(sentence: Any) -> bool:
     if not _is_transcription_segment(sentence):
         return False
@@ -122,8 +104,7 @@ def _is_source_sentence(sentence: Any) -> bool:
         _matches_source_words(sentence, words)
         and isinstance(indices, list)
         and len(indices) == len(words)
-        and all(type(index) is int and index >= 0 for index in indices)
-        and all(right == left + 1 for left, right in zip(indices, indices[1:]))
+        and has_contiguous_word_indices(indices)
     )
 
 
@@ -137,8 +118,8 @@ def _matches_source_words(segment: Dict, words: Any) -> bool:
             not isinstance(word, dict)
             or not isinstance(word.get("word"), str)
             or not word["word"].strip()
-            or not _is_finite_number(word.get("start"))
-            or not _is_finite_number(word.get("end"))
+            or not is_finite_number(word.get("start"))
+            or not is_finite_number(word.get("end"))
             or word["start"] > word["end"]
         ):
             return False
@@ -147,8 +128,8 @@ def _matches_source_words(segment: Dict, words: Any) -> bool:
         previous_end = word["end"]
     if segment["start"] != words[0]["start"] or segment["end"] != words[-1]["end"]:
         return False
-    expected = _source_content_signature("".join(word["word"] for word in words))
-    return bool(expected) and _source_content_signature(segment["text"]) == expected
+    expected = source_content_signature("".join(word["word"] for word in words))
+    return bool(expected) and source_content_signature(segment["text"]) == expected
 
 
 def _is_source_grouping(record: Any) -> bool:
