@@ -6,6 +6,8 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from .utils import has_contiguous_word_indices
+
 PORTRAIT_SUBTITLE_PUNCTUATION = frozenset("，。！？；：、")
 DELIVERY_BREAK_PUNCTUATION = PORTRAIT_SUBTITLE_PUNCTUATION | frozenset(",.!?;:")
 HALF_WIDTH_WORD_CONNECTORS = frozenset("_-'./:@?&=%+#~’")
@@ -113,26 +115,6 @@ def _presentation_diagnostic(
     )
 
 
-def _structural_diagnostic(
-    diagnostics: List[DeliveryDiagnostic],
-    cue_index: int,
-    code: str,
-    message: str,
-    segment: Optional[Dict] = None,
-) -> None:
-    start, end = _segment_timing(segment)
-    diagnostics.append(
-        DeliveryDiagnostic(
-            "Structural Defect",
-            code,
-            cue_index,
-            message,
-            start=start,
-            end=end,
-        )
-    )
-
-
 def _segment_timing(segment: Optional[Dict]) -> Tuple[Optional[float], Optional[float]]:
     if not isinstance(segment, dict):
         return None, None
@@ -146,106 +128,56 @@ def _segment_timing(segment: Optional[Dict]) -> Tuple[Optional[float], Optional[
     return start, end
 
 
-def _validate_source_words(
-    segment: Dict,
-    cue_index: int,
-    diagnostics: List[DeliveryDiagnostic],
-) -> None:
+def _word_timing_error(
+    words: List[Dict], *, require_positive_duration: bool = False
+) -> Optional[Tuple[str, str]]:
+    """Point timings are valid evidence, but cannot drive transcript splitting."""
+    previous_end = None
+    for word in words:
+        if not isinstance(word, dict):
+            return "missing_source_word_timing", "a Source Word has no usable timing"
+        try:
+            start, end = float(word["start"]), float(word["end"])
+        except (KeyError, TypeError, ValueError):
+            return "missing_source_word_timing", "a Source Word has no usable timing"
+        if not math.isfinite(start) or not math.isfinite(end):
+            return "invalid_source_word_timing", "a Source Word has non-finite timing"
+        if start < 0 or end < 0:
+            return "invalid_source_word_timing", "a Source Word has a negative timestamp"
+        if require_positive_duration and end <= start:
+            return "non_positive_duration", "a Source Word has no positive duration"
+        if end < start and not math.isclose(end, start, abs_tol=1e-9):
+            return "invalid_source_word_timing", "a Source Word has reversed timing"
+        if previous_end is not None and start < previous_end and not math.isclose(
+            start, previous_end, abs_tol=1e-9
+        ):
+            return "overlap_timing", "Source Word timings overlap"
+        previous_end = end
+    return None
+
+
+def _source_word_error(segment: Dict) -> Optional[Tuple[str, str]]:
     words = segment.get("source_words")
     if words is None:
         words = segment.get("words")
     indices = segment.get("source_word_indices")
     if words is None:
         if indices is not None:
-            _structural_diagnostic(
-                diagnostics,
-                cue_index,
-                "missing_source_word_timing",
-                "mapped cue has no Source Word timing",
-                segment,
-            )
-        return
+            return "missing_source_word_timing", "mapped cue has no Source Word timing"
+        return None
     if not isinstance(words, list) or not words:
-        _structural_diagnostic(
-            diagnostics,
-            cue_index,
-            "missing_source_word_timing",
-            "cue Source Words are missing",
-            segment,
-        )
-        return
+        return "missing_source_word_timing", "cue Source Words are missing"
 
-    previous_end = None
-    for word in words:
-        try:
-            word_start = float(word["start"])
-            word_end = float(word["end"])
-        except (KeyError, TypeError, ValueError):
-            _structural_diagnostic(
-                diagnostics,
-                cue_index,
-                "missing_source_word_timing",
-                "a Source Word has no usable timing",
-                segment,
-            )
-            return
-        if not math.isfinite(word_start) or not math.isfinite(word_end):
-            _structural_diagnostic(
-                diagnostics,
-                cue_index,
-                "invalid_source_word_timing",
-                "a Source Word has non-finite timing",
-                segment,
-            )
-            return
-        if word_start < 0 or word_end < 0:
-            _structural_diagnostic(
-                diagnostics,
-                cue_index,
-                "invalid_source_word_timing",
-                "a Source Word has a negative timestamp",
-                segment,
-            )
-            return
-        if word_end < word_start and not math.isclose(word_end, word_start, abs_tol=1e-9):
-            _structural_diagnostic(
-                diagnostics,
-                cue_index,
-                "invalid_source_word_timing",
-                "a Source Word has reversed timing",
-                segment,
-            )
-            return
-        if (
-            previous_end is not None
-            and word_start < previous_end
-            and not math.isclose(word_start, previous_end, abs_tol=1e-9)
-        ):
-            _structural_diagnostic(
-                diagnostics,
-                cue_index,
-                "overlap_timing",
-                "Source Word timings overlap",
-                segment,
-            )
-            return
-        previous_end = word_end
-
-    if indices is not None:
-        valid_indices = (
-            isinstance(indices, list)
-            and len(indices) == len(words)
-            and all(type(index) is int and index >= 0 for index in indices)
-            and all(right == left + 1 for left, right in zip(indices, indices[1:]))
-        )
-        if not valid_indices:
-            _structural_diagnostic(
-                diagnostics,
-                cue_index,
-                "invalid_source_coverage",
-                "Source Word indices must cover one continuous range",
-                segment,
-            )
+    error = _word_timing_error(words)
+    if error:
+        return error
+    if indices is not None and not (
+        isinstance(indices, list)
+        and len(indices) == len(words)
+        and has_contiguous_word_indices(indices)
+    ):
+        return "invalid_source_coverage", "Source Word indices must cover one continuous range"
+    return None
 
 
 def _is_half_width_word_character(character: str) -> bool:
@@ -378,6 +310,54 @@ def delivery_metrics(
     }
 
 
+def _cue_timing(
+    segment: Dict, cue_index: int, previous_end: Optional[float], diagnostics: List[DeliveryDiagnostic]
+) -> Optional[Tuple[float, float]]:
+    """Record timing and mapping findings before measuring a display candidate."""
+    def defect(code: str, message: str) -> None:
+        start, end = _segment_timing(segment)
+        diagnostics.append(DeliveryDiagnostic(
+            "Structural Defect", code, cue_index, message, start=start, end=end,
+        ))
+
+    text = segment.get("text")
+    if not isinstance(text, str) or not text.strip():
+        defect("empty_piece", "cue text is empty")
+        return None
+    try:
+        start, end = float(segment["start"]), float(segment["end"])
+    except (KeyError, TypeError, ValueError):
+        defect("invalid_timing", "cue start and end must be numeric")
+        return None
+    if not math.isfinite(start) or not math.isfinite(end):
+        defect("invalid_timing", "cue start and end must be finite")
+        return None
+
+    negative_timestamp = start < 0 or end < 0
+    if negative_timestamp:
+        defect("invalid_timing", "cue start and end must not be negative")
+    if math.isclose(end, start, abs_tol=1e-9):
+        diagnostics.append(DeliveryDiagnostic(
+            "Warning", "non_positive_duration", cue_index, "zero-duration cue was omitted",
+            start=start, end=end,
+        ))
+        return None
+    if end < start:
+        defect("reversed_timing", "cue end precedes its start")
+        return None
+    if negative_timestamp:
+        return None
+
+    if previous_end is not None and start < previous_end and not math.isclose(
+        start, previous_end, abs_tol=1e-9
+    ):
+        defect("overlap_timing", "cue overlaps the previous cue")
+    word_error = _source_word_error(segment)
+    if word_error:
+        defect(*word_error)
+    return start, end
+
+
 def apply_delivery_profile(
     segments: List[Dict],
     profile: DeliveryProfile,
@@ -395,89 +375,19 @@ def apply_delivery_profile(
         ):
             continue
         cue_index += 1
-        if not isinstance(text, str) or not text.strip():
-            _structural_diagnostic(
-                diagnostics,
-                cue_index,
-                "empty_piece",
-                "cue text is empty",
-                segment,
-            )
+        timing = _cue_timing(segment, cue_index, previous_end, diagnostics)
+        if timing is None:
             continue
-        try:
-            start = float(segment["start"])
-            end = float(segment["end"])
-        except (KeyError, TypeError, ValueError):
-            _structural_diagnostic(
-                diagnostics,
-                cue_index,
-                "invalid_timing",
-                "cue start and end must be numeric",
-                segment,
-            )
-            continue
-        if not math.isfinite(start) or not math.isfinite(end):
-            _structural_diagnostic(
-                diagnostics,
-                cue_index,
-                "invalid_timing",
-                "cue start and end must be finite",
-                segment,
-            )
-            continue
-        negative_timestamp = start < 0 or end < 0
-        if negative_timestamp:
-            _structural_diagnostic(
-                diagnostics,
-                cue_index,
-                "invalid_timing",
-                "cue start and end must not be negative",
-                segment,
-            )
-        if end < start and not math.isclose(end, start, abs_tol=1e-9):
-            _structural_diagnostic(
-                diagnostics,
-                cue_index,
-                "reversed_timing",
-                "cue end precedes its start",
-                segment,
-            )
-            continue
-        if math.isclose(end, start, abs_tol=1e-9):
-            diagnostics.append(
-                DeliveryDiagnostic(
-                    "Warning",
-                    "non_positive_duration",
-                    cue_index,
-                    "zero-duration cue was omitted",
-                    start=start,
-                    end=end,
-                )
-            )
-            continue
-        if negative_timestamp:
-            continue
-        if (
-            previous_end is not None
-            and start < previous_end
-            and not math.isclose(start, previous_end, abs_tol=1e-9)
-        ):
-            _structural_diagnostic(
-                diagnostics,
-                cue_index,
-                "overlap_timing",
-                "cue overlaps the previous cue",
-                segment,
-            )
+        start, end = timing
         previous_end = max(previous_end, end) if previous_end is not None else end
-        _validate_source_words(segment, cue_index, diagnostics)
 
         cue = segment.copy()
-        cue["text"] = _wrap_delivery_text(text, profile)
+        cue["text"] = _wrap_delivery_text(segment["text"], profile)
         cues.append(cue)
         duration = end - start
         cells = visual_cell_count(cue["text"])
-        rendered_lines = estimated_rendered_line_count(text, profile)
+        lines = cue["text"].splitlines() or [cue["text"]]
+        rendered_lines = len(lines)
         if rendered_lines > profile.target_rendered_lines:
             diagnostics.append(
                 DeliveryDiagnostic(
@@ -491,63 +401,29 @@ def apply_delivery_profile(
                 )
             )
         _presentation_diagnostic(
-            diagnostics,
-            cue_index,
-            "cps",
-            cells / duration,
-            profile.warning_cps,
-            profile.repair_cps,
-            "cells/s",
-            start,
-            end,
+            diagnostics, cue_index, "cps", cells / duration,
+            profile.warning_cps, profile.repair_cps, "cells/s", start, end,
         )
         _presentation_diagnostic(
-            diagnostics,
-            cue_index,
-            "cue_cells",
-            cells,
-            profile.warning_cue_cells,
-            profile.repair_cue_cells,
-            "cells",
-            start,
-            end,
+            diagnostics, cue_index, "cue_cells", cells,
+            profile.warning_cue_cells, profile.repair_cue_cells, "cells", start, end,
         )
-        for line in cue["text"].splitlines() or [cue["text"]]:
+        for line in lines:
             _presentation_diagnostic(
-                diagnostics,
-                cue_index,
-                "line_cells",
-                visual_cell_count(line),
-                profile.warning_line_cells,
-                profile.repair_line_cells,
-                "cells",
-                start,
-                end,
+                diagnostics, cue_index, "line_cells", visual_cell_count(line),
+                profile.warning_line_cells, profile.repair_line_cells, "cells", start, end,
             )
-        if duration < profile.repair_min_duration or duration > profile.repair_max_duration:
-            severity, limit = "Repair Limit", (
-                profile.repair_min_duration
-                if duration < profile.repair_min_duration
-                else profile.repair_max_duration
-            )
-        elif duration < profile.warning_min_duration or duration > profile.warning_max_duration:
-            severity, limit = "Warning", (
-                profile.warning_min_duration
-                if duration < profile.warning_min_duration
-                else profile.warning_max_duration
-            )
-        else:
-            continue
-        diagnostics.append(
-            DeliveryDiagnostic(
-                severity,
-                "duration",
-                cue_index,
-                f"{duration:g}s is outside the {limit:g}s limit",
-                start=start,
-                end=end,
-            )
-        )
+        for severity, minimum, maximum in (
+            ("Repair Limit", profile.repair_min_duration, profile.repair_max_duration),
+            ("Warning", profile.warning_min_duration, profile.warning_max_duration),
+        ):
+            if duration < minimum or duration > maximum:
+                limit = minimum if duration < minimum else maximum
+                diagnostics.append(DeliveryDiagnostic(
+                    severity, "duration", cue_index, f"{duration:g}s is outside the {limit:g}s limit",
+                    start=start, end=end,
+                ))
+                break
 
     return DeliveryGateResult(cues, diagnostics)
 
@@ -560,28 +436,18 @@ def delivery_gate_report(
     source_timing_diagnostics: Optional[Sequence[object]] = None,
 ) -> str:
     """Return a compact, reviewable Delivery Gate report."""
-    severities = ("Warning", "Repair Limit", "Structural Defect")
-    lines = [f"Delivery Gate ({profile.name})"]
     metrics = delivery_metrics(result, profile)
-    lines.extend(
-        [
-            f"Cues: {metrics['cues']}",
-            f"Rendered Lines: {metrics['rendered_lines']}",
-            f"Multiline Cues: {metrics['multiline_cues']}",
-            f"Short Cues: {metrics['short_cues']}",
-            f"Long Cues: {metrics['long_cues']}",
-        ]
-    )
-    for severity in severities:
-        count = sum(
-            diagnostic.severity == severity for diagnostic in result.diagnostics
-        )
-        label = {
-            "Warning": "Warnings",
-            "Repair Limit": "Repair Limits",
-            "Structural Defect": "Structural Defects",
-        }[severity]
-        lines.append(f"{label}: {count}")
+    lines = [
+        f"Delivery Gate ({profile.name})",
+        f"Cues: {metrics['cues']}",
+        f"Rendered Lines: {metrics['rendered_lines']}",
+        f"Multiline Cues: {metrics['multiline_cues']}",
+        f"Short Cues: {metrics['short_cues']}",
+        f"Long Cues: {metrics['long_cues']}",
+    ]
+    for severity in ("Warning", "Repair Limit", "Structural Defect"):
+        count = sum(diagnostic.severity == severity for diagnostic in result.diagnostics)
+        lines.append(f"{severity}s: {count}")
     for diagnostic in result.diagnostics:
         outcome = f"; outcome={diagnostic.outcome}" if diagnostic.outcome else ""
         timing = ""
@@ -615,30 +481,21 @@ def delivery_gate_report(
     return "\n".join(lines)
 
 
-def _split_no_words(seg: Dict, max_chars: int, max_duration: float) -> List[Dict]:
-    """
-    Proportional time split for segments without word-level timestamps.
-    Time is distributed linearly by character count as a speech-rate proxy.
-    """
-    text = seg.get("text", "").strip()
-    start = float(seg["start"])
-    end = float(seg["end"])
+def _split_no_words(
+    text: str, start: float, end: float, max_chars: int, max_duration: float
+) -> List[Dict]:
+    """Split a long transcript proportionally when word timing is unavailable."""
     duration = end - start
-
-    if not text or (len(text) <= max_chars and duration <= max_duration):
-        return [seg]
-
     n_by_duration = math.ceil(duration / max_duration) if max_duration > 0 else 1
     n_by_chars = math.ceil(len(text) / max_chars) if max_chars > 0 else 1
     n_splits = max(n_by_duration, n_by_chars, 2)
     target_chars = math.ceil(len(text) / n_splits)
 
-    tokens = text.split()
     chunks: List[str] = []
     current: List[str] = []
     current_len = 0
 
-    for token in tokens:
+    for token in text.split():
         token_len = len(token) + (1 if current else 0)  # +1 for joining space
         current.append(token)
         current_len += token_len
@@ -650,55 +507,23 @@ def _split_no_words(seg: Dict, max_chars: int, max_duration: float) -> List[Dict
     if current:
         chunks.append(" ".join(current))
 
-    if not chunks:
-        return [seg]
-
-    total_chars = max(1, len(text))
-    result: List[Dict] = []
+    result = []
     char_pos = 0
-
+    chunk_start = start
     for i, chunk in enumerate(chunks):
-        chunk_text = chunk.strip()
-        if not chunk_text:
-            continue
-        chunk_start = start + (char_pos / total_chars) * duration
         char_pos += len(chunk)
-        chunk_end = end if i == len(chunks) - 1 else start + (char_pos / total_chars) * duration
-        result.append({
-            "text": chunk_text,
-            "start": round(chunk_start, 3),
-            "end": round(chunk_end, 3),
-        })
-
-    return result if result else [seg]
+        chunk_end = end if i == len(chunks) - 1 else start + (char_pos / len(text)) * duration
+        result.append({"text": chunk, "start": round(chunk_start, 3), "end": round(chunk_end, 3)})
+        chunk_start = chunk_end
+    return result
 
 
 def _has_usable_word_timestamps(words: object) -> bool:
-    if not isinstance(words, list) or not words:
-        return False
-    previous_end: Optional[float] = None
-    for word in words:
-        if not isinstance(word, dict):
-            return False
-        try:
-            start = float(word["start"])
-            end = float(word["end"])
-        except (KeyError, TypeError, ValueError):
-            return False
-        if (
-            not math.isfinite(start)
-            or not math.isfinite(end)
-            or start < 0
-            or end <= start
-            or (
-                previous_end is not None
-                and start < previous_end
-                and not math.isclose(start, previous_end, abs_tol=1e-9)
-            )
-        ):
-            return False
-        previous_end = end
-    return True
+    return (
+        isinstance(words, list)
+        and bool(words)
+        and _word_timing_error(words, require_positive_duration=True) is None
+    )
 
 
 def split_long_segments(segments: List[Dict], max_chars: int = 40, max_duration: float = 7.0) -> List[Dict]:
@@ -706,19 +531,14 @@ def split_long_segments(segments: List[Dict], max_chars: int = 40, max_duration:
     Splits segments that exceed ``max_chars`` or ``max_duration``.
 
     Whisper segments (with per-word timestamps) are split at word boundaries.
-    Multimodal segments (no ``words`` key) fall back to proportional text split
-    via :func:`_split_no_words`.
+    Without usable word timing the split is proportional to text length.
     """
     split_segments = []
 
     for source_segment in segments:
         text = source_segment.get("text", "").strip()
-        try:
-            start = float(source_segment["start"])
-            end = float(source_segment["end"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if not text or not math.isfinite(start) or not math.isfinite(end) or end <= start:
+        start, end = _segment_timing(source_segment)
+        if not text or start is None or end is None or end <= start:
             continue
         seg = {**source_segment, "start": start, "end": end}
         duration = end - start
@@ -732,75 +552,43 @@ def split_long_segments(segments: List[Dict], max_chars: int = 40, max_duration:
             continue
 
         if words is None:
-            split_segments.extend(_split_no_words(seg, max_chars, max_duration))
+            split_segments.extend(_split_no_words(text, start, end, max_chars, max_duration))
             continue
-            
-        # Split logic: Try to split into chunks that fit constraints
-        current_chunk_words = []
-        current_chunk_start = words[0]["start"]
-        
-        for i, word_info in enumerate(words):
-            current_chunk_words.append(word_info)
-            
-            # Check if adding this word exceeds limits relative to chunk start
-            chunk_text = "".join([w["word"] for w in current_chunk_words]).strip()
-            chunk_duration = word_info["end"] - current_chunk_start
-            
-            # Look ahead to see if next word would break the limit
-            next_word_breaks = False
-            if i + 1 < len(words):
-                next_word = words[i+1]
-                next_text_len = len(chunk_text) + len(next_word["word"])
-                next_duration = next_word["end"] - current_chunk_start
-                if next_text_len > max_chars or next_duration > max_duration:
-                    next_word_breaks = True
-            
-            # If we need to split here (either current is long enough, or next breaks it)
-            # But ensure we have at least something in the chunk
-            if next_word_breaks or i == len(words) - 1:
-                split_segments.append({
-                    "text": chunk_text,
-                    "start": current_chunk_start,
-                    "end": word_info["end"],
-                    "words": current_chunk_words
-                })
-                # Reset for next chunk
-                if i + 1 < len(words):
-                    current_chunk_start = words[i+1]["start"]
-                    current_chunk_words = []
-                    
+
+        chunk = []
+        for index, word in enumerate(words):
+            chunk.append(word)
+            chunk_start = chunk[0]["start"]
+            chunk_text = "".join(item["word"] for item in chunk).strip()
+            if index + 1 < len(words):
+                upcoming = words[index + 1]
+                next_length = len(chunk_text) + len(upcoming["word"])
+                next_duration = upcoming["end"] - chunk_start
+                if not (next_length > max_chars or next_duration > max_duration):
+                    continue
+            split_segments.append({
+                "text": chunk_text, "start": chunk_start, "end": word["end"], "words": chunk,
+            })
+            chunk = []
+
     return split_segments
 
 
-def generate_srt(
-    segments: List[Dict],
-    output_path: str,
-) -> None:
-    """
-    Generates an SRT subtitle file from translated segments.
+def _srt_timestamp(seconds: float) -> str:
+    # Round once to integer milliseconds, as in the subtitle bundle.
+    total = round(float(seconds) * 1000)
+    sign = "-" if total < 0 else ""
+    hours, remainder = divmod(abs(total), 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    whole, milliseconds = divmod(remainder, 1000)
+    return f"{sign}{hours:02}:{minutes:02}:{whole:02},{milliseconds:03}"
 
-    Args:
-        segments: A list of segments with text, start, and end times.
-        output_path: The path to save the .srt file.
-    """
-    with open(output_path, "w", encoding="utf-8") as f:
-        for i, seg in enumerate(segments):
-            start_time = seg["start"]
-            end_time = seg["end"]
-            text = seg["text"]
 
-            # Round once to integer milliseconds; bundle and both tracks share this policy.
-            def timestamp(seconds):
-                total = round(float(seconds) * 1000)
-                sign = "-" if total < 0 else ""
-                hours, remainder = divmod(abs(total), 3600000)
-                minutes, remainder = divmod(remainder, 60000)
-                whole, milliseconds = divmod(remainder, 1000)
-                return f"{sign}{hours:02}:{minutes:02}:{whole:02},{milliseconds:03}"
-            start_srt = timestamp(start_time)
-            end_srt = timestamp(end_time)
-
-            f.write(f"{i + 1}\n")
-            f.write(f"{start_srt} --> {end_srt}\n")
-            f.write(f"{text}\n\n")
+def generate_srt(segments: List[Dict], output_path: str) -> None:
+    """Write every cue using its saved text and millisecond timing."""
+    with open(output_path, "w", encoding="utf-8") as output:
+        for index, segment in enumerate(segments, 1):
+            start = _srt_timestamp(segment["start"])
+            end = _srt_timestamp(segment["end"])
+            output.write(f"{index}\n{start} --> {end}\n{segment['text']}\n\n")
     print(f"SRT file generated at {output_path}")

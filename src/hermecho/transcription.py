@@ -19,6 +19,13 @@ MLX_MODEL_NAMES = {
     "large": MLX_LARGE_V3_MODEL,
     "large-v3": MLX_LARGE_V3_MODEL,
 }
+_WHISPER_OPTIONS = {
+    "word_timestamps": True,
+    "verbose": True,
+    "condition_on_previous_text": False,
+    "no_speech_threshold": 0.85,
+    "compression_ratio_threshold": 1.7,
+}
 
 
 def _mlx_model_path(model: str) -> str:
@@ -73,6 +80,17 @@ def resolve_transcription_backend(
     return "whisper"
 
 
+def _mlx_times(entry: Dict, label: str) -> Optional[tuple[float, float]]:
+    """Missing timestamps are fatal. Non-finite or reversed spans are excluded."""
+    try:
+        start, end = float(entry["start"]), float(entry["end"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise RuntimeError(f"MLX Whisper returned invalid {label}.") from error
+    if not math.isfinite(start) or not math.isfinite(end) or start > end:
+        return None
+    return start, end
+
+
 def _normalise_mlx_result(result: Any) -> tuple[str, List[Dict]]:
     """Return MLX segments in the existing Whisper segment and word schema."""
     if not isinstance(result, dict) or not isinstance(result.get("segments"), list):
@@ -86,14 +104,13 @@ def _normalise_mlx_result(result: Any) -> tuple[str, List[Dict]]:
     excluded_segments = 0
     excluded_words = 0
     for segment in result["segments"]:
-        text = segment.get("text") if isinstance(segment, dict) else None
-        words = segment.get("words") if isinstance(segment, dict) else None
         if (
             not isinstance(segment, dict)
-            or not isinstance(text, str)
-            or not isinstance(words, list)
+            or not isinstance(segment.get("text"), str)
+            or not isinstance(segment.get("words"), list)
         ):
             raise RuntimeError("MLX Whisper returned an invalid transcription segment.")
+        text, words = segment["text"], segment["words"]
         if not text.strip() and not words:
             continue
         if not all(
@@ -101,50 +118,23 @@ def _normalise_mlx_result(result: Any) -> tuple[str, List[Dict]]:
             for word in words
         ):
             raise RuntimeError("MLX Whisper returned an invalid Source Word timestamp.")
-        try:
-            start = float(segment["start"])
-            end = float(segment["end"])
-        except (KeyError, TypeError, ValueError) as error:
-            raise RuntimeError("MLX Whisper returned invalid segment timestamps.") from error
-        if not math.isfinite(start) or not math.isfinite(end) or start > end:
+        timing = _mlx_times(segment, "segment timestamps")
+        if timing is None:
             excluded_segments += 1
             continue
 
         normalised_words = []
-        invalid_word_timestamp = False
         for word in words:
-            try:
-                word_start = float(word["start"])
-                word_end = float(word["end"])
-            except (KeyError, TypeError, ValueError) as error:
-                raise RuntimeError("MLX Whisper returned invalid Source Word timestamp.") from error
-            if (
-                not math.isfinite(word_start)
-                or not math.isfinite(word_end)
-                or word_start > word_end
-            ):
+            span = _mlx_times(word, "Source Word timestamp")
+            if span is None:
                 excluded_words += 1
-                invalid_word_timestamp = True
+                excluded_segments += 1
                 break
-            normalised_words.append(
-                {
-                    "word": word["word"],
-                    "start": word_start,
-                    "end": word_end,
-                }
-            )
-        if invalid_word_timestamp:
-            excluded_segments += 1
-            continue
-
-        normalised_segments.append(
-            {
-                "start": start,
-                "end": end,
-                "text": text,
-                "words": normalised_words,
-            }
-        )
+            normalised_words.append({"word": word["word"], "start": span[0], "end": span[1]})
+        else:
+            normalised_segments.append({
+                "start": timing[0], "end": timing[1], "text": text, "words": normalised_words,
+            })
 
     if excluded_segments or excluded_words:
         print(
@@ -173,18 +163,15 @@ def _transcribe_with_mlx(
     mlx_model = _mlx_model_path(model)
 
     print(f"Loading MLX Whisper model from {mlx_model}...")
-    clip_options = {"clip_timestamps": clip_timestamps} if clip_timestamps is not None else {}
+    options: Dict[str, Any] = _WHISPER_OPTIONS.copy()
+    if clip_timestamps is not None:
+        options["clip_timestamps"] = clip_timestamps
     result = mlx_whisper.transcribe(  # type: ignore
         audio_path,
         path_or_hf_repo=mlx_model,
         language=language,
-        word_timestamps=True,
-        verbose=True,
         temperature=temperature,
-        condition_on_previous_text=False,
-        no_speech_threshold=0.85,
-        compression_ratio_threshold=1.7,
-        **clip_options,
+        **options,
     )
     detected_language, segments = _normalise_mlx_result(result)
     if not segments:
@@ -209,7 +196,7 @@ def repair_mlx_word_timing(
 ) -> List[Dict]:
     """Acquire fresh local evidence around overlaps, joining only at stable anchors."""
     from .openrouter_transcription import (
-        _ffprobe_duration, _splice_boundary_words,
+        _ffprobe_duration, _segments_from_words, _splice_boundary_words,
         _validate_absolute_words, _write_json,
     )
     from .checkpoints import fingerprint_file
@@ -291,27 +278,22 @@ def repair_mlx_word_timing(
     position = 0
     for segment in segments:
         original = segment.get("words", [])
-        if original and words[position:position + len(original)] == original:
+        if not original:
+            continue
+        try:
+            next_position = words.index(original[0], position)
+        except ValueError:
+            continue
+        result.extend(_segments_from_words(words[position:next_position]))
+        position = next_position
+        if words[position:position + len(original)] == original:
             result.append(copy.deepcopy(segment))
             position += len(original)
-            continue
-        if original and original[0] in words[position:]:
-            next_position = words.index(original[0], position)
-            if next_position > position:
-                acquired = words[position:next_position]
-                result.append({"start": acquired[0]["start"], "end": acquired[-1]["end"],
-                               "text": " ".join(w["word"].strip() for w in acquired), "words": acquired})
-                position = next_position
-            if words[position:position + len(original)] == original:
-                result.append(copy.deepcopy(segment))
-                position += len(original)
-    if position < len(words):
-        acquired = words[position:]
-        result.append({"start": acquired[0]["start"], "end": acquired[-1]["end"],
-                       "text": " ".join(w["word"].strip() for w in acquired), "words": acquired})
-    from .sentence_first import build_source_sentences
+    result.extend(_segments_from_words(words[position:]))
 
-    build_source_sentences(result)
+    from .sentence_first import validate_source_words
+
+    validate_source_words(result)
     audit["status"] = "complete"
     save_audit()
     return result
@@ -358,16 +340,12 @@ def transcribe_audio(
         whisper_model = whisper.load_model(model)
 
         print(f"Transcribing audio locally (language: {language or 'auto'})...")
-        result = whisper_model.transcribe(  # type: ignore
+        result: Dict[str, Any] = whisper_model.transcribe(
             audio_path,
             language=language,
-            word_timestamps=True,
-            verbose=True,
             fp16=False,
             temperature=temperature,
-            condition_on_previous_text=False,
-            no_speech_threshold=0.85,
-            compression_ratio_threshold=1.7,
+            **_WHISPER_OPTIONS,
         )
 
         if not result["segments"]:

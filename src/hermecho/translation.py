@@ -20,6 +20,7 @@ from .prompts import (
     build_source_boundary_review_prompt,
     build_translation_prompt,
 )
+from .utils import _JSONObject
 
 
 _request_counts: ContextVar[dict | None] = ContextVar("translation_request_counts", default=None)
@@ -48,6 +49,7 @@ OVERLAP_SIZE = 3         # Number of segments to overlap
 
 _MAX_TRANSLATION_RETRIES = 2
 _CONFIGURATION_ERROR = "_configuration_error"
+_TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
 
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
@@ -58,36 +60,23 @@ OPENROUTER_PROVIDER_ROUTING = {
 }
 
 
-def translation_prompt_fingerprint() -> str:
-    """Return a fingerprint that changes whenever the translation prompt changes."""
+def _prompt_fingerprint(builder: Callable[..., str]) -> str:
     try:
-        source = inspect.getsource(build_translation_prompt)
+        source = inspect.getsource(builder)
     except (OSError, TypeError):
-        code = build_translation_prompt.__code__
+        code = builder.__code__
         source = repr((code.co_code, code.co_consts))
     return hashlib.sha256(source.encode("utf-8")).hexdigest()
+
+
+def translation_prompt_fingerprint() -> str:
+    """Return a fingerprint that changes whenever the translation prompt changes."""
+    return _prompt_fingerprint(build_translation_prompt)
 
 
 def source_boundary_prompt_fingerprint() -> str:
     """Return a fingerprint for the ambiguous Source Sentence review prompt."""
-    try:
-        source = inspect.getsource(build_source_boundary_review_prompt)
-    except (OSError, TypeError):
-        code = build_source_boundary_review_prompt.__code__
-        source = repr((code.co_code, code.co_consts))
-    return hashlib.sha256(source.encode("utf-8")).hexdigest()
-
-
-class _JSONObject(dict):
-    """JSON object that retains duplicate keys for Translation Gate validation."""
-
-    def __init__(self, pairs: List[Tuple[str, Any]]) -> None:
-        super().__init__()
-        self.duplicate_keys: List[str] = []
-        for key, value in pairs:
-            if key in self:
-                self.duplicate_keys.append(key)
-            self[key] = value
+    return _prompt_fingerprint(build_source_boundary_review_prompt)
 
 
 def _translation_retry_delay(attempt: int) -> float:
@@ -117,7 +106,7 @@ def _merge_api_usage_tokens(
     """Accumulate token usage counts into totals."""
     if not usage or not isinstance(usage, dict):
         return
-    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+    for key in _TOKEN_FIELDS:
         val = usage.get(key)
         if val is not None:
             totals[key] = totals.get(key, 0) + int(val)
@@ -131,55 +120,27 @@ def _log_translation_api_tokens(
     if not usage:
         print(f"{label}: (no usage metadata)")
         return
-    pt = usage.get("prompt_tokens")
-    ct = usage.get("completion_tokens")
-    tt = usage.get("total_tokens")
-    parts = []
-    if pt is not None:
-        parts.append(f"prompt_tokens={pt}")
-    if ct is not None:
-        parts.append(f"completion_tokens={ct}")
-    if tt is not None:
-        parts.append(f"total_tokens={tt}")
+    parts = [f"{key}={usage[key]}" for key in _TOKEN_FIELDS if usage.get(key) is not None]
     if parts:
         print(f"{label}: " + ", ".join(parts))
     else:
         print(f"{label}: usage={usage!r}")
 
 
-def _read_usage_field(usage: Any, key: str) -> Optional[int]:
-    if usage is None:
-        return None
-    if isinstance(usage, dict):
-        value = usage.get(key)
-    else:
-        value = getattr(usage, key, None)
-    return int(value) if value is not None else None
+def _response_field(obj: Any, key: str) -> Any:
+    """OpenAI-compatible responses can contain either SDK objects or dictionaries."""
+    return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
 
 
 def _usage_from_openai_response(response: Any) -> Optional[Dict[str, Any]]:
-    """
-    Extract token usage from an OpenAI-compatible chat completion response.
-
-    Maps OpenAI usage fields to a canonical dict with prompt_tokens,
-    completion_tokens, and total_tokens.
-    """
-    if response is None:
-        return None
+    """Keep reported counts, including zero, without inferring missing values."""
     usage = getattr(response, "usage", None)
-    if usage is None:
-        return None
-    out: Dict[str, Any] = {}
-    pt = _read_usage_field(usage, "prompt_tokens")
-    ct = _read_usage_field(usage, "completion_tokens")
-    tt = _read_usage_field(usage, "total_tokens")
-    if pt is not None:
-        out["prompt_tokens"] = pt
-    if ct is not None:
-        out["completion_tokens"] = ct
-    if tt is not None:
-        out["total_tokens"] = tt
-    return out if out else None
+    counts = {}
+    for key in _TOKEN_FIELDS:
+        value = _response_field(usage, key)
+        if value is not None:
+            counts[key] = int(value)
+    return counts or None
 
 
 def _message_content_from_openai_response(response: Any) -> str:
@@ -187,15 +148,8 @@ def _message_content_from_openai_response(response: Any) -> str:
     choices = getattr(response, "choices", None)
     if not choices:
         raise ValueError("OpenRouter response did not include any choices.")
-    choice = choices[0]
-    if isinstance(choice, dict):
-        message = choice.get("message")
-    else:
-        message = getattr(choice, "message", None)
-    if isinstance(message, dict):
-        content = message.get("content")
-    else:
-        content = getattr(message, "content", None)
+    message = _response_field(choices[0], "message")
+    content = _response_field(message, "content")
     if not isinstance(content, str):
         raise ValueError("OpenRouter response message did not include text content.")
     return content
@@ -275,47 +229,32 @@ def _validate_translation_response(
         _translation_id(segment, index): segment
         for index, segment in enumerate(requested_segments)
     }
-    requested_ids = set(requested_by_id)
+
+    def reject_all(rule: str) -> Tuple[Dict[str, str], Dict[str, List[str]]]:
+        return {}, {translation_id: [rule] for translation_id in requested_by_id}
+
     if (
         not isinstance(response_json, dict)
         or set(response_json) != {"translations"}
         or not isinstance(response_json["translations"], dict)
     ):
-        return {}, {
-            translation_id: ["malformed_response"]
-            for translation_id in requested_by_id
-        }
+        return reject_all("malformed_response")
 
     duplicate_keys = getattr(response_json, "duplicate_keys", [])
     if duplicate_keys:
-        rule = f"duplicate_key({', '.join(sorted(duplicate_keys))})"
-        return {}, {
-            translation_id: [rule]
-            for translation_id in requested_by_id
-        }
+        return reject_all(f"duplicate_key({', '.join(sorted(duplicate_keys))})")
 
     translations = response_json["translations"]
     duplicate_ids = getattr(translations, "duplicate_keys", [])
     if duplicate_ids:
-        rule = f"duplicate_id({', '.join(sorted(duplicate_ids))})"
-        return {}, {
-            translation_id: [rule]
-            for translation_id in requested_by_id
-        }
+        return reject_all(f"duplicate_id({', '.join(sorted(duplicate_ids))})")
 
     if any(not isinstance(translation_id, str) for translation_id in translations):
-        return {}, {
-            translation_id: ["malformed_id"]
-            for translation_id in requested_by_id
-        }
+        return reject_all("malformed_id")
 
-    extra_ids = set(translations) - requested_ids
+    extra_ids = translations.keys() - requested_by_id.keys()
     if extra_ids:
-        rule = f"unexpected_id({', '.join(sorted(extra_ids))})"
-        return {}, {
-            translation_id: [rule]
-            for translation_id in requested_by_id
-        }
+        return reject_all(f"unexpected_id({', '.join(sorted(extra_ids))})")
 
     accepted: Dict[str, str] = {}
     defects: Dict[str, List[str]] = {}
@@ -527,6 +466,23 @@ def _translate_chunk_with_gate(
     return None, usage_totals, defects
 
 
+def _translated_segments(
+    segments: List[Dict], translations: Dict[str, str], preserve_markers: bool
+) -> Optional[List[Dict]]:
+    """Restore original order and optional markers without renumbering source IDs."""
+    result = []
+    for index, segment in enumerate(segments):
+        source = segment.get("text", "").strip()
+        if not source or (source == "[no speech]" and not preserve_markers):
+            continue
+        text = source if source == "[no speech]" else translations.get(str(index))
+        if text is None:
+            _report_translation_gate_failure({str(index): ["missing_id"]})
+            return None
+        result.append({**segment, "source_text": source, "text": text})
+    return result
+
+
 def translate_segments(
     segments: List[Dict],
     target_language: str,
@@ -581,47 +537,19 @@ def translate_segments(
             total=0,
             pct=100,
         )
-        if preserve_markers:
-            return [
-                {
-                    **segment,
-                    "source_text": segment.get("text", "").strip(),
-                    "text": segment.get("text", "").strip(),
-                }
-                for segment in segments
-                if segment.get("text", "").strip() == "[no speech]"
-            ]
-        return []
+        return _translated_segments(segments, {}, preserve_markers)
 
     translated_segments_text: Dict[str, str] = {}
 
-    def load_accepted_chunk(chunk_index: int, chunk: List[Dict]) -> Optional[Dict[str, str]]:
-        if accepted_chunk_loader is None:
-            return None
-        cached = accepted_chunk_loader(chunk_index, chunk)
-        if cached is None:
-            return None
-        accepted, defects = _validate_translation_response(
-            {"translations": cached},
-            chunk,
-            locked_terms,
-        )
-        return accepted if not defects else None
-
-    # Calculate the total length to decide on the translation strategy
-    full_text = "\n".join([seg["text"] for seg in translation_segments])
-    # A rough estimation of the overhead from the prompt template and reference material
-    prompt_overhead = len(reference_material or "") + 1000
-    total_length = len(full_text) + prompt_overhead
+    # Include the newlines between segments and the estimated prompt overhead.
+    text_length = sum(len(segment["text"]) for segment in translation_segments) + num_segments - 1
+    total_length = text_length + len(reference_material or "") + 1000
 
     try:
         usage_totals: Dict[str, int] = {}
         single_batch = total_length < TOKEN_THRESHOLD
         if single_batch:
-            print(
-                "Text is short enough. Attempting to translate in a "
-                "single batch."
-            )
+            print("Text is short enough. Attempting to translate in a single batch.")
             chunk_size = num_segments
             strategy_message = "Using single batch translation"
             progress_description = "Translating (single batch)"
@@ -647,7 +575,7 @@ def translate_segments(
             unit=progress_unit,
         ):
             start_index = chunk_index * chunk_size
-            end_index = min(start_index + chunk_size, num_segments)
+            end_index = start_index + chunk_size
             chunk = translation_segments[start_index:end_index]
 
             if single_batch:
@@ -659,12 +587,11 @@ def translate_segments(
                 )
             else:
                 prev_start = max(0, start_index - OVERLAP_SIZE)
-                prev_context_segments = translation_segments[prev_start:start_index]
-                next_end = min(end_index + OVERLAP_SIZE, num_segments)
-                next_context_segments = translation_segments[end_index:next_end]
+                previous = translation_segments[prev_start:start_index]
+                following = translation_segments[end_index:end_index + OVERLAP_SIZE]
                 context = {
-                    "prev": "\n".join(seg["text"] for seg in prev_context_segments),
-                    "next": "\n".join(seg["text"] for seg in next_context_segments),
+                    "prev": "\n".join(seg["text"] for seg in previous),
+                    "next": "\n".join(seg["text"] for seg in following),
                 }
                 emit_progress(
                     "translation",
@@ -674,9 +601,17 @@ def translate_segments(
                     total=num_chunks,
                 )
 
-            translated_chunk = load_accepted_chunk(chunk_index, chunk)
-            chunk_usage: Dict[str, int] = {}
-            defects: Dict[str, List[str]] = {}
+            cached = (
+                accepted_chunk_loader(chunk_index, chunk)
+                if accepted_chunk_loader is not None else None
+            )
+            translated_chunk = None
+            if cached is not None:
+                accepted, defects = _validate_translation_response(
+                    {"translations": cached}, chunk, locked_terms
+                )
+                if not defects:
+                    translated_chunk = accepted
             if translated_chunk is None:
                 translated_chunk, chunk_usage, defects = _translate_chunk_with_gate(
                     chunk,
@@ -686,13 +621,12 @@ def translate_segments(
                     context,
                     locked_terms,
                 )
-                if translated_chunk is not None and accepted_chunk_saver is not None:
+                _merge_api_usage_tokens(usage_totals, chunk_usage)
+                if translated_chunk is None:
+                    _report_translation_gate_failure(defects)
+                    return None
+                if accepted_chunk_saver is not None:
                     accepted_chunk_saver(chunk_index, chunk, translated_chunk)
-            _merge_api_usage_tokens(usage_totals, chunk_usage)
-
-            if translated_chunk is None:
-                _report_translation_gate_failure(defects)
-                return None
 
             translated_segments_text.update(translated_chunk)
             if not single_batch:
@@ -709,26 +643,9 @@ def translate_segments(
             usage_totals,
         )
 
-        final_segments = []
-        for i, segment in enumerate(segments):
-            original_text = segment.get("text", "").strip()
-            if not original_text:
-                continue
-            if original_text == "[no speech]":
-                if preserve_markers:
-                    marker_segment = segment.copy()
-                    marker_segment["source_text"] = original_text
-                    marker_segment["text"] = original_text
-                    final_segments.append(marker_segment)
-                continue
-            translated_text = translated_segments_text.get(str(i))
-            if translated_text is None:
-                _report_translation_gate_failure({str(i): ["missing_id"]})
-                return None
-            translated_segment = segment.copy()
-            translated_segment["source_text"] = original_text
-            translated_segment["text"] = translated_text
-            final_segments.append(translated_segment)
+        final_segments = _translated_segments(segments, translated_segments_text, preserve_markers)
+        if final_segments is None:
+            return None
 
         print("Text translated successfully.")
         emit_progress(

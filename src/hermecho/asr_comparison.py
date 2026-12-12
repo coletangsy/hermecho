@@ -5,7 +5,6 @@ import argparse
 import difflib
 import importlib.metadata
 import json
-import math
 import platform
 import statistics
 import subprocess
@@ -14,11 +13,18 @@ import time
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Optional, Sequence, TypeGuard
+
+from .utils import is_finite_number
 
 
 BASELINE_BACKEND = "whisper"
 CANDIDATE_BACKEND = "mlx"
+_BACKENDS = (BASELINE_BACKEND, CANDIDATE_BACKEND)
+_STYLE_FIELDS = (
+    "font_name", "fonts_dir", "font_size", "outline_width",
+    "box_background", "margin_v", "margin_h", "alignment",
+)
 DEFAULT_EVIDENCE_DIR = Path("output/asr-comparison")
 DEFAULT_START = "00:29:30.000"
 DEFAULT_END = "00:39:30.000"
@@ -79,31 +85,14 @@ def evidence_allows_mlx(evidence_dir: str | Path, *, model: str) -> bool:
     ):
         return False
 
-    expected_order = [
-        backend
-        for _ in range(RUNS_PER_BACKEND)
-        for backend in (BASELINE_BACKEND, CANDIDATE_BACKEND)
-    ]
-    if not all(isinstance(run, dict) for run in runs):
+    expected_order = _BACKENDS * RUNS_PER_BACKEND
+    if len(runs) != len(expected_order):
         return False
-    if [run.get("backend") for run in runs] != expected_order:
-        return False
-
-    timings: dict[str, list[float]] = {BASELINE_BACKEND: [], CANDIDATE_BACKEND: []}
-    for iteration, run in enumerate(runs):
-        backend = expected_order[iteration]
-        value = run.get("transcription_seconds")
-        if (
-            not _successful_process(
-                run,
-                backend,
-                iteration=iteration // 2 + 1,
-                warm_cache=False,
-            )
-            or not _valid_metric(value)
-        ):
+    timings: dict[str, list[float]] = {backend: [] for backend in _BACKENDS}
+    for index, (backend, run) in enumerate(zip(expected_order, runs)):
+        if not _successful_process(run, backend, iteration=index // len(_BACKENDS) + 1, warm_cache=False):
             return False
-        timings[backend].append(float(value))
+        timings[backend].append(float(run["transcription_seconds"]))
 
     if statistics.median(timings[CANDIDATE_BACKEND]) >= statistics.median(timings[BASELINE_BACKEND]):
         return False
@@ -117,7 +106,9 @@ def _manifest_allows_mlx(manifest: dict[str, Any], directory: Path, model: str) 
     shared = manifest.get("shared")
     baseline = manifest.get("baseline")
     candidate = manifest.get("candidate")
-    if not all(isinstance(value, dict) for value in (media_range, shared, baseline, candidate)):
+    if not isinstance(media_range, dict) or not isinstance(shared, dict):
+        return False
+    if not isinstance(baseline, dict) or not isinstance(candidate, dict):
         return False
 
     source = media_range.get("source")
@@ -147,34 +138,21 @@ def _manifest_allows_mlx(manifest: dict[str, Any], directory: Path, model: str) 
 
 
 def _shared_options_are_valid(shared: dict[str, Any], model: str) -> bool:
-    required_shared = {
-        "model_checkpoint",
-        "machine",
-        "runtime_versions",
-        "language",
-        "temperature",
-        "prompt",
-        "references",
-        "translation",
-        "subtitle_style",
-        "effective_cli_options",
-    }
-    if not required_shared.issubset(shared):
+    if not {"model_checkpoint", "language", "prompt"}.issubset(shared):
         return False
     language = shared["language"]
-    temperature = shared["temperature"]
-    prompt = shared["prompt"]
-    references = shared["references"]
-    translation = shared["translation"]
-    subtitle_style = shared["subtitle_style"]
-    options = shared["effective_cli_options"]
+    temperature = shared.get("temperature")
+    references = shared.get("references")
+    translation = shared.get("translation")
+    subtitle_style = shared.get("subtitle_style")
+    options = shared.get("effective_cli_options")
     if (
         shared["model_checkpoint"] != model
-        or not isinstance(shared["machine"], dict)
-        or not isinstance(shared["runtime_versions"], dict)
+        or not isinstance(shared.get("machine"), dict)
+        or not isinstance(shared.get("runtime_versions"), dict)
         or not _optional_text(language)
-        or not _finite_number(temperature)
-        or not _optional_text(prompt)
+        or not is_finite_number(temperature)
+        or not _optional_text(shared["prompt"])
         or not isinstance(references, dict)
         or not all(
             _nonempty_text(references.get(field))
@@ -189,62 +167,26 @@ def _shared_options_are_valid(shared: dict[str, Any], model: str) -> bool:
         or not _subtitle_style_is_valid(subtitle_style)
     ):
         return False
-    return _effective_options_match_shared(
-        options,
-        model=model,
-        language=language,
-        temperature=temperature,
-        references=references,
-        translation=translation,
-        subtitle_style=subtitle_style,
+    if not isinstance(options, dict):
+        return False
+    return (
+        _nonempty_text(options.get("video_filename"))
+        and _nonempty_text(options.get("input_dir"))
+        and options.get("model") == model
+        and options.get("language") == language
+        and options.get("temperature") == temperature
+        and options.get("target_language") == translation["target_language"]
+        and options.get("translation_model") == translation["model"]
+        and options.get("reference_file") == references["reference_file"]
+        and options.get("locked_terms_file") == references["locked_terms_file"]
+        and options.get("save_source_transcript") is True
+        and _nonnegative_integer(options.get("stage_cooldown"))
+        and all(options.get(key) == subtitle_style[key] for key in _STYLE_FIELDS)
+        and options["box_background"] == _cli_defaults().box_background
     )
 
 
-def _effective_options_match_shared(
-    options: Any,
-    *,
-    model: str,
-    language: Optional[str],
-    temperature: float,
-    references: dict[str, Any],
-    translation: dict[str, Any],
-    subtitle_style: dict[str, Any],
-) -> bool:
-    if not isinstance(options, dict):
-        return False
-    if not all(
-        _nonempty_text(options.get(field))
-        for field in ("video_filename", "input_dir")
-    ):
-        return False
-    if (
-        options.get("model") != model
-        or options.get("language") != language
-        or options.get("temperature") != temperature
-        or options.get("target_language") != translation["target_language"]
-        or options.get("translation_model") != translation["model"]
-        or options.get("reference_file") != references["reference_file"]
-        or options.get("locked_terms_file") != references["locked_terms_file"]
-        or options.get("save_source_transcript") is not True
-        or not _nonnegative_integer(options.get("stage_cooldown"))
-    ):
-        return False
-    return all(
-        options.get(field) == subtitle_style[field]
-        for field in (
-            "font_name",
-            "fonts_dir",
-            "font_size",
-            "outline_width",
-            "box_background",
-            "margin_v",
-            "margin_h",
-            "alignment",
-        )
-    ) and options["box_background"] == _cli_defaults().box_background
-
-
-def _subtitle_style_is_valid(style: Any) -> bool:
+def _subtitle_style_is_valid(style: Any) -> TypeGuard[dict[str, Any]]:
     if not isinstance(style, dict):
         return False
     return (
@@ -265,19 +207,6 @@ def _nonempty_text(value: Any) -> bool:
 
 def _optional_text(value: Any) -> bool:
     return value is None or _nonempty_text(value)
-
-
-def _finite_number(value: Any) -> bool:
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        return False
-    try:
-        return math.isfinite(value)
-    except OverflowError:
-        return False
-
-
-def _nonnegative_number(value: Any) -> bool:
-    return _finite_number(value) and value >= 0
 
 
 def _positive_integer(value: Any) -> bool:
@@ -306,11 +235,11 @@ def _required_artifacts_exist(directory: Path, artifacts: Any) -> bool:
 
 
 def _successful_warmups(warmups: Any) -> bool:
-    if not isinstance(warmups, list) or len(warmups) != 2:
+    if not isinstance(warmups, list) or len(warmups) != len(_BACKENDS):
         return False
     return all(
         _successful_process(warmup, backend, warm_cache=True)
-        for warmup, backend in zip(warmups, (BASELINE_BACKEND, CANDIDATE_BACKEND))
+        for warmup, backend in zip(warmups, _BACKENDS)
     )
 
 
@@ -378,7 +307,7 @@ def run_comparison(config: ComparisonConfig) -> Path:
     _write_json(output_dir / "candidate_manifest.json", {**manifest["shared"], "transcription_backend": CANDIDATE_BACKEND})
 
     warmups: list[dict[str, Any]] = []
-    for backend in (BASELINE_BACKEND, CANDIDATE_BACKEND):
+    for backend in _BACKENDS:
         warm = _run_once(config, range_path, output_dir / "warm" / backend, backend, warm_cache=True)
         warmups.append(warm)
         if not warm["completed"]:
@@ -389,7 +318,7 @@ def run_comparison(config: ComparisonConfig) -> Path:
 
     runs: list[dict[str, Any]] = []
     for iteration in range(1, RUNS_PER_BACKEND + 1):
-        for backend in (BASELINE_BACKEND, CANDIDATE_BACKEND):
+        for backend in _BACKENDS:
             run = _run_once(
                 config,
                 range_path,
@@ -423,7 +352,7 @@ def run_comparison(config: ComparisonConfig) -> Path:
 
 def _manifest(config: ComparisonConfig, range_path: Path) -> dict[str, Any]:
     source_stat = config.video_path.stat()
-    fonts_dir, box_background = _effective_cli_style(config)
+    options = _common_cli_options(config, range_path)
     return {
         "comparison_variable": "transcription_backend",
         "media_range": {
@@ -458,22 +387,8 @@ def _manifest(config: ComparisonConfig, range_path: Path) -> dict[str, Any]:
                 "model": config.translation_model,
                 "target_language": config.target_language,
             },
-            "subtitle_style": {
-                "font_name": config.font_name,
-                "fonts_dir": fonts_dir,
-                "font_size": config.font_size,
-                "outline_width": config.outline_width,
-                "box_background": box_background,
-                "margin_v": config.margin_v,
-                "margin_h": config.margin_h,
-                "alignment": config.alignment,
-            },
-            "effective_cli_options": _common_cli_options(
-                config,
-                range_path,
-                fonts_dir,
-                box_background,
-            ),
+            "subtitle_style": {key: options[key] for key in _STYLE_FIELDS},
+            "effective_cli_options": options,
         },
         "baseline": {"transcription_backend": BASELINE_BACKEND},
         "candidate": {"transcription_backend": CANDIDATE_BACKEND},
@@ -494,26 +409,17 @@ def _runtime_versions() -> dict[str, Optional[str]]:
     }
 
 
-def _effective_cli_style(config: ComparisonConfig) -> tuple[str, bool]:
-    defaults = _cli_defaults()
-    fonts_dir = config.fonts_dir if config.fonts_dir is not None else defaults.fonts_dir
-    if not fonts_dir:
-        raise RuntimeError("Hermecho CLI has no effective fonts directory.")
-    return fonts_dir, defaults.box_background
-
-
 def _cli_defaults() -> argparse.Namespace:
     from .cli import parse_args
 
     return parse_args(["comparison.mp4"])
 
 
-def _common_cli_options(
-    config: ComparisonConfig,
-    range_path: Path,
-    fonts_dir: str,
-    box_background: bool,
-) -> dict[str, Any]:
+def _common_cli_options(config: ComparisonConfig, range_path: Path) -> dict[str, Any]:
+    defaults = _cli_defaults()
+    fonts_dir = config.fonts_dir if config.fonts_dir is not None else defaults.fonts_dir
+    if not fonts_dir:
+        raise RuntimeError("Hermecho CLI has no effective fonts directory.")
     return {
         "video_filename": range_path.name,
         "input_dir": str(range_path.parent),
@@ -528,7 +434,7 @@ def _common_cli_options(
         "fonts_dir": fonts_dir,
         "font_size": config.font_size,
         "outline_width": config.outline_width,
-        "box_background": box_background,
+        "box_background": defaults.box_background,
         "margin_v": config.margin_v,
         "margin_h": config.margin_h,
         "alignment": config.alignment,
@@ -616,13 +522,14 @@ def _run_once(
             record.update(_run_artifacts(run_dir))
         except OSError as error:
             record["artifact_error"] = str(error)
-    if result.returncode != 0 or not _has_metrics(record):
+    succeeded = result.returncode == 0 and _has_metrics(record)
+    if not succeeded:
         error = metrics.get("error")
         if not isinstance(error, str) or not error.strip():
             error = result.stderr.strip() or result.stdout.strip()
         if isinstance(error, str) and error.strip():
             record["error"] = error.strip()
-    record["completed"] = result.returncode == 0 and _has_metrics(record) and (
+    record["completed"] = succeeded and (
         warm_cache or all(key in record for key in ("source_transcript", "final_subtitles", "video"))
     )
     if not record["completed"]:
@@ -656,48 +563,32 @@ def _pipeline_args(
     backend: str,
     warm_cache: bool,
 ) -> list[str]:
-    fonts_dir, box_background = _effective_cli_style(config)
+    options = _common_cli_options(config, range_path)
     args = [
-        range_path.name,
-        "--input_dir",
-        str(range_path.parent),
-        "--output_dir",
-        str(run_dir),
-        "--model",
-        config.model,
-        "--transcription-backend",
-        backend,
-        "--target_language",
-        config.target_language,
-        "--translation_model",
-        config.translation_model,
-        "--reference_file",
-        str(config.reference_file),
-        "--locked-terms-file",
-        str(config.locked_terms_file),
-        "--temperature",
-        str(config.temperature),
-        "--font_name",
-        config.font_name,
-        "--font_size",
-        str(config.font_size),
-        "--outline_width",
-        str(config.outline_width),
-        "--margin_v",
-        str(config.margin_v),
-        "--margin_h",
-        str(config.margin_h),
-        "--alignment",
-        str(config.alignment),
-        "--stage-cooldown",
-        str(config.stage_cooldown),
+        options["video_filename"],
+        "--input_dir", options["input_dir"],
+        "--output_dir", str(run_dir),
+        "--model", options["model"],
+        "--transcription-backend", backend,
+        "--target_language", options["target_language"],
+        "--translation_model", options["translation_model"],
+        "--reference_file", options["reference_file"],
+        "--locked-terms-file", options["locked_terms_file"],
+        "--temperature", str(options["temperature"]),
+        "--font_name", options["font_name"],
+        "--font_size", str(options["font_size"]),
+        "--outline_width", str(options["outline_width"]),
+        "--margin_v", str(options["margin_v"]),
+        "--margin_h", str(options["margin_h"]),
+        "--alignment", str(options["alignment"]),
+        "--stage-cooldown", str(options["stage_cooldown"]),
         "--save-source-transcript",
     ]
-    if box_background:
+    if options["box_background"]:
         args.append("--box_background")
-    if config.language:
-        args.extend(["--language", config.language])
-    args.extend(["--fonts-dir", fonts_dir])
+    if options["language"]:
+        args.extend(["--language", options["language"]])
+    args.extend(["--fonts-dir", options["fonts_dir"]])
     if warm_cache:
         args.append("--transcribe-only")
     return args
@@ -719,15 +610,11 @@ def _one_artifact(run_dir: Path, pattern: str) -> Path:
 
 
 def _has_metrics(record: dict[str, Any]) -> bool:
-    return all(_valid_metric(record.get(key)) for key in (
-        "transcription_seconds",
-        "end_to_end_seconds",
-        "peak_memory_bytes",
-    ))
-
-
-def _valid_metric(value: Any) -> bool:
-    return _nonnegative_number(value)
+    for key in ("transcription_seconds", "end_to_end_seconds", "peak_memory_bytes"):
+        value = record.get(key)
+        if not is_finite_number(value) or value < 0:
+            return False
+    return True
 
 
 def _comparison_report(
@@ -747,7 +634,7 @@ def _comparison_report(
 
 def _timing_summary(runs: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
     summary: dict[str, dict[str, float]] = {}
-    for backend in (BASELINE_BACKEND, CANDIDATE_BACKEND):
+    for backend in _BACKENDS:
         matching = [run for run in runs if run.get("backend") == backend and run.get("completed")]
         if not matching:
             continue
@@ -810,7 +697,7 @@ def _run_ffmpeg(command: list[str]) -> None:
 def _write_review(output_dir: Path, report: dict[str, Any], diff_path: Path, composite_path: Path) -> None:
     summary = report["summary"]
     timing_rows = []
-    for backend in (BASELINE_BACKEND, CANDIDATE_BACKEND):
+    for backend in _BACKENDS:
         values = summary[backend]
         timing_rows.append(
             f"| {backend} | {values['median_transcription_seconds']:.3f} | "
@@ -927,26 +814,30 @@ def _write_json(path: Path, value: dict[str, Any]) -> None:
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> ComparisonConfig:
-    parser = argparse.ArgumentParser(description="Run a repeatable Whisper-versus-MLX comparison.")
+    # Let ComparisonConfig supply defaults for options omitted on the command line.
+    parser = argparse.ArgumentParser(
+        description="Run a repeatable Whisper-versus-MLX comparison.",
+        argument_default=argparse.SUPPRESS,
+    )
     parser.add_argument("video_path", type=Path)
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_EVIDENCE_DIR)
-    parser.add_argument("--start", default=DEFAULT_START)
-    parser.add_argument("--end", default=DEFAULT_END)
-    parser.add_argument("--model", default="large")
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--start")
+    parser.add_argument("--end")
+    parser.add_argument("--model")
     parser.add_argument("--language")
-    parser.add_argument("--temperature", type=float, default=0.0)
-    parser.add_argument("--reference-file", type=Path, default=Path("references/tripleS.md"))
-    parser.add_argument("--locked-terms-file", type=Path, default=Path("references/locked_terms.json"))
-    parser.add_argument("--translation-model", default="deepseek/deepseek-v4.1-flash")
-    parser.add_argument("--target-language", default="Traditional Chinese (Taiwan)")
-    parser.add_argument("--font-name", default="Heiti TC")
+    parser.add_argument("--temperature", type=float)
+    parser.add_argument("--reference-file", type=Path)
+    parser.add_argument("--locked-terms-file", type=Path)
+    parser.add_argument("--translation-model")
+    parser.add_argument("--target-language")
+    parser.add_argument("--font-name")
     parser.add_argument("--fonts-dir")
-    parser.add_argument("--font-size", type=int, default=12)
-    parser.add_argument("--outline-width", type=int, default=0)
-    parser.add_argument("--margin-v", type=int, default=20)
-    parser.add_argument("--margin-h", type=int, default=10)
-    parser.add_argument("--alignment", type=int, default=2)
-    parser.add_argument("--stage-cooldown", type=int, default=0)
+    parser.add_argument("--font-size", type=int)
+    parser.add_argument("--outline-width", type=int)
+    parser.add_argument("--margin-v", type=int)
+    parser.add_argument("--margin-h", type=int)
+    parser.add_argument("--alignment", type=int)
+    parser.add_argument("--stage-cooldown", type=int)
     args = parser.parse_args(argv)
     return ComparisonConfig(**vars(args))
 

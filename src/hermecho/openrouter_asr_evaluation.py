@@ -3,11 +3,9 @@ from __future__ import annotations
 
 import argparse
 import base64
-import hashlib
 import json
 import math
 import os
-import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,10 +15,18 @@ from urllib.request import Request, urlopen
 
 from dotenv import load_dotenv
 
+from .checkpoints import fingerprint_file
+from .openrouter_transcription import (
+    TRANSCRIPTION_ASSEMBLY_RULES,
+    TRANSCRIPTION_URL,
+    _normalise_words,
+    _words_for_output,
+    _write_json,
+)
 from .transcription import transcribe_audio
+from .video_processing import _ffprobe_duration, extract_audio_window as _extract_audio
 
 
-TRANSCRIPTION_URL = "https://openrouter.ai/api/v1/audio/transcriptions"
 MODELS = (
     "google/gemini-3.5-transcribe",
     "microsoft/mai-transcribe-2",
@@ -34,72 +40,6 @@ REVIEW_WINDOWS = ((25, 55), (90, 120), (210, 240), (345, 375), (430, 460))
 
 class CostUnknownError(RuntimeError):
     """A request may have been billed, but its cost was not reported."""
-
-
-def _write_json(path: Path, value: Any) -> None:
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
-
-
-def _ffprobe_duration(path: Path) -> float:
-    result = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-         "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
-        check=True, capture_output=True, text=True,
-    )
-    duration = float(result.stdout.strip())
-    if not math.isfinite(duration) or duration <= 0:
-        raise ValueError(f"Invalid media duration: {path}")
-    return duration
-
-
-def _extract_audio(source: Path, destination: Path, start: float = 0,
-                   duration: float | None = None) -> None:
-    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
-    if start:
-        command.extend(["-ss", str(start)])
-    command.extend(["-i", str(source), "-map", "0:a:0", "-vn"])
-    if duration is not None:
-        command.extend(["-t", str(duration)])
-    command.extend(["-ac", "1", "-ar", "16000", "-codec:a", "libmp3lame",
-                    "-b:a", "64k", str(destination)])
-    subprocess.run(command, check=True, capture_output=True, text=True)
-    if not destination.is_file() or destination.stat().st_size == 0:
-        raise RuntimeError(f"Audio extraction produced no data: {destination}")
-
-
-def _normalise_words(response: dict[str, Any], duration: float) -> list[dict[str, Any]]:
-    raw_words = response.get("words")
-    if raw_words is None and isinstance(response.get("segments"), list):
-        raw_words = []
-        for segment in response["segments"]:
-            if not isinstance(segment, dict) or not isinstance(segment.get("words"), list):
-                raise ValueError("Response contains a segment without word-level timestamps")
-            raw_words.extend(segment["words"])
-    if not isinstance(raw_words, list) or not raw_words:
-        raise ValueError("Response has no word-level timestamps")
-    words = []
-    previous_end = 0.0
-    for index, raw in enumerate(raw_words):
-        if not isinstance(raw, dict) or not isinstance(raw.get("word"), str) or not raw["word"].strip():
-            raise ValueError("Response contains a malformed word")
-        try:
-            if isinstance(raw["start"], bool) or isinstance(raw["end"], bool):
-                raise ValueError("Boolean timestamps are not numeric evidence")
-            start, end = float(raw["start"]), float(raw["end"])
-        except (KeyError, TypeError, ValueError, OverflowError) as error:
-            raise ValueError("Response contains a word without numeric timestamps") from error
-        if (not math.isfinite(start) or not math.isfinite(end) or start < 0
-                or start > end or end > duration + 2 or start < previous_end):
-            raise ValueError(
-                "Response contains invalid or unordered word timestamps "
-                f"at word {index}: start={start:g}, end={end:g}, "
-                f"previous_end={previous_end:g}, duration={duration:g}"
-            )
-        words.append({"word": raw["word"], "start": start, "end": end})
-        previous_end = end
-    return words
 
 
 def _request_transcription(audio_path: Path, model: str, api_key: str,
@@ -156,10 +96,6 @@ def _request_transcription(audio_path: Path, model: str, api_key: str,
     return result
 
 
-def _local_words(segments: list[dict[str, Any]], duration: float) -> list[dict[str, Any]]:
-    return _normalise_words({"segments": segments}, duration)
-
-
 def _word_text(words: list[dict[str, Any]], start: float, end: float) -> str:
     selected = [entry["word"].strip() for entry in words
                 if start <= (entry["start"] + entry["end"]) / 2 < end]
@@ -209,8 +145,6 @@ def _review_document(output_dir: Path, duration: float,
 
 def run_evaluation(video_path: Path, output_dir: Path, max_cost_usd: float) -> dict[str, Any]:
     """Run one isolated evaluation; preserve partial artifacts on failure."""
-    from .openrouter_transcription import TRANSCRIPTION_ASSEMBLY_RULES, _words_for_output
-
     load_dotenv()
     api_key = os.getenv("OPENROUTER_API_KEY")
     if not api_key:
@@ -228,8 +162,7 @@ def run_evaluation(video_path: Path, output_dir: Path, max_cost_usd: float) -> d
     audio_path = output_dir / "audio.mp3"
     _extract_audio(video_path, audio_path)
     audio_duration = _ffprobe_duration(audio_path)
-    with video_path.open("rb") as source_file:
-        source_hash = hashlib.file_digest(source_file, "sha256").hexdigest()
+    source_hash = fingerprint_file(str(video_path))
     _write_json(output_dir / "manifest.json", {
         "source": str(video_path.resolve()), "source_sha256": source_hash,
         "duration_seconds": duration, "audio_seconds": audio_duration,
@@ -281,7 +214,7 @@ def run_evaluation(video_path: Path, output_dir: Path, max_cost_usd: float) -> d
         segments = transcribe_audio(str(audio_path), "large", "ko", backend="whisper")
         if segments is None:
             raise RuntimeError("Local Whisper baseline failed")
-        baseline = {"model": "whisper:large", "words": _local_words(segments, audio_duration),
+        baseline = {"model": "whisper:large", "words": _normalise_words({"segments": segments}, audio_duration),
                     "elapsed_seconds": round(time.monotonic() - started, 3),
                     "elapsed_scope": "local transcription only", "cost_usd": 0.0}
         baseline["timing"] = _timing_summary(baseline["words"])

@@ -16,10 +16,6 @@ TIMING_POLICY = "source-sentence-preserved-v1"
 
 
 _TIMESTAMP_FRAGMENT = r"-?\d+:\d{2}:\d{2}[,.]\d{3}"
-_TIMESTAMP_RE = re.compile(
-    r"(?P<sign>-?)(?P<hours>\d+):(?P<minutes>\d{2}):"
-    r"(?P<seconds>\d{2})[,.](?P<millis>\d{3})"
-)
 _TIMING_LINE_RE = re.compile(
     rf"^\s*(?P<start>{_TIMESTAMP_FRAGMENT})\s*-->\s*"
     rf"(?P<end>{_TIMESTAMP_FRAGMENT})(?:\s+.*)?\s*$"
@@ -27,20 +23,12 @@ _TIMING_LINE_RE = re.compile(
 
 
 def _parse_timestamp(value: str, block_number: int) -> float:
-    match = _TIMESTAMP_RE.fullmatch(value)
-    if match is None:
-        raise ValueError(f"Invalid source SRT time in block {block_number}")
-    minutes = int(match.group("minutes"))
-    seconds = int(match.group("seconds"))
+    """Convert a timestamp already matched by _TIMING_LINE_RE to seconds."""
+    hours, minutes, seconds, millis = map(int, re.split(r"[:,.]", value.removeprefix("-")))
     if minutes >= 60 or seconds >= 60:
         raise ValueError(f"Invalid source SRT time in block {block_number}")
-    milliseconds = (
-        int(match.group("hours")) * 3_600_000
-        + minutes * 60_000
-        + seconds * 1_000
-        + int(match.group("millis"))
-    )
-    return (-1 if match.group("sign") else 1) * milliseconds / 1000
+    total = ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis
+    return (-total if value.startswith("-") else total) / 1000
 
 
 def read_source_srt(path: str) -> list[dict[str, Any]]:
@@ -54,9 +42,7 @@ def read_source_srt(path: str) -> list[dict[str, Any]]:
     reversed, or overlaps another cue.
     """
     with open(path, encoding="utf-8-sig") as handle:
-        content = handle.read().replace("\r\n", "\n").replace("\r", "\n")
-    content = content.lstrip("\ufeff")
-    normalized = content.strip("\n")
+        normalized = handle.read().lstrip("\ufeff").strip("\n")
     blocks = re.split(r"\n[ \t]*\n", normalized) if normalized else []
     result: list[dict[str, Any]] = []
     for number, block in enumerate(blocks, 1):
@@ -68,25 +54,21 @@ def read_source_srt(path: str) -> list[dict[str, Any]]:
         if len(lines) < 2:
             raise ValueError(f"Invalid source SRT block {number}")
 
-        timing_index = 0
-        match = _TIMING_LINE_RE.fullmatch(lines[timing_index].strip())
-        if match is None and len(lines) >= 2:
-            identifier = lines[0].strip()
-            if not identifier:
-                raise ValueError(f"Invalid source SRT block {number}")
-            timing_index = 1
-            match = _TIMING_LINE_RE.fullmatch(lines[timing_index].strip())
+        match = _TIMING_LINE_RE.fullmatch(lines[0].strip())
+        if match is None:
+            lines = lines[1:]  # Optional identifier.
+            match = _TIMING_LINE_RE.fullmatch(lines[0].strip())
         if match is None:
             raise ValueError(f"Invalid source SRT block {number}")
 
-        text_lines = lines[timing_index + 1 :]
-        if not text_lines or not "\n".join(text_lines).strip():
+        text = "\n".join(lines[1:])
+        if not text.strip():
             raise ValueError(f"Invalid source SRT block {number}: missing text")
         result.append(
             {
                 "start": _parse_timestamp(match.group("start"), number),
                 "end": _parse_timestamp(match.group("end"), number),
-                "text": "\n".join(text_lines),
+                "text": text,
             }
         )
     if not result:
@@ -110,6 +92,13 @@ def preserve_source_translation(
     return cues
 
 
+def _timing_ms(cue: dict[str, Any]) -> dict[str, int]:
+    return {
+        "start_ms": round(float(cue["start"]) * 1000),
+        "end_ms": round(float(cue["end"]) * 1000),
+    }
+
+
 def render_plan(
     cues: list[dict[str, Any]], duration: float | None
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -117,12 +106,16 @@ def render_plan(
     omitted: list[dict[str, Any]] = []
     for index, cue in enumerate(cues):
         start, end = float(cue["start"]), float(cue["end"])
-        visible_start, visible_end = max(0, start), min(end, duration) if duration is not None else end
-        reason = "non_positive_duration" if end <= start else "outside_video" if visible_end <= visible_start else None
-        if reason:
-            omitted.append({"cue_id": f"translation-{index}", "start_ms": round(start * 1000), "end_ms": round(end * 1000), "reason": reason})
+        visible_start = max(0, start)
+        visible_end = min(end, duration) if duration is not None else end
+        if end <= start:
+            reason = "non_positive_duration"
+        elif visible_end <= visible_start:
+            reason = "outside_video"
         else:
             visible.append({**cue, "start": visible_start, "end": visible_end})
+            continue
+        omitted.append({"cue_id": f"translation-{index}", **_timing_ms(cue), "reason": reason})
     return visible, omitted
 
 
@@ -138,21 +131,40 @@ def write_bundle(
     duration: float | None,
     source_timing_diagnostics: list[SourceTimingDiagnostic] | None = None,
 ) -> dict[str, Any]:
-    # The old profile is used for diagnostics only. It must never change saved cues.
-    diagnostics = [dict(asdict(d), severity="Warning") for d in apply_delivery_profile(translated, profile).diagnostics]
+    # Presentation findings never change the saved cues or their timing.
+    diagnostics = apply_delivery_profile(translated, profile).diagnostics
     _, omitted = render_plan(translated, duration)
     source_cues, translation_cues = [], []
     for index, (original, cue) in enumerate(zip(source, translated)):
-        timing = {"start_ms": round(float(original["start"]) * 1000), "end_ms": round(float(original["end"]) * 1000)}
-        sid = f"source-{index}"
-        source_cues.append({"cue_id": sid, "order": index, "text": original["text"], **timing, "source_word_indices": original.get("source_word_indices", []), "source_words": original.get("source_words", [])})
-        translation_cues.append({"cue_id": f"translation-{index}", "order": index, "text": cue["text"], **timing, "source_cue_ids": [sid]})
-    bundle = {"bundle_version": 1, "grouping_policy_version": GROUPING_POLICY, "timing_policy_version": TIMING_POLICY, "source_fingerprint": video_fingerprint, "source_language": source_language, "target_language": target_language, "source_cues": source_cues, "translation_cues": translation_cues, "diagnostics": diagnostics, "omitted": omitted, "llm_request_counts": {"boundary_review": 0, "alignment": 0, "fit_repair": 0}}
-    bundle["source_timing_diagnostics"] = [
-        dict(asdict(diagnostic), severity="Warning") for diagnostic in source_timing_diagnostics or []
-    ]
-    bundle["translation_sdk_requests"] = translation_request_counts()
-    bundle["request_count_scope"] = "application SDK calls; SDK transport retries excluded"
+        timing = _timing_ms(original)
+        source_id = f"source-{index}"
+        source_cues.append({
+            "cue_id": source_id, "order": index, "text": original["text"], **timing,
+            "source_word_indices": original.get("source_word_indices", []),
+            "source_words": original.get("source_words", []),
+        })
+        translation_cues.append({
+            "cue_id": f"translation-{index}", "order": index, "text": cue["text"], **timing,
+            "source_cue_ids": [source_id],
+        })
+    bundle = {
+        "bundle_version": 1,
+        "grouping_policy_version": GROUPING_POLICY,
+        "timing_policy_version": TIMING_POLICY,
+        "source_fingerprint": video_fingerprint,
+        "source_language": source_language,
+        "target_language": target_language,
+        "source_cues": source_cues,
+        "translation_cues": translation_cues,
+        "diagnostics": [dict(asdict(d), severity="Warning") for d in diagnostics],
+        "omitted": omitted,
+        "llm_request_counts": {"boundary_review": 0, "alignment": 0, "fit_repair": 0},
+        "source_timing_diagnostics": [
+            dict(asdict(d), severity="Warning") for d in source_timing_diagnostics or []
+        ],
+        "translation_sdk_requests": translation_request_counts(),
+        "request_count_scope": "application SDK calls; SDK transport retries excluded",
+    }
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(bundle, handle, ensure_ascii=False, allow_nan=False, indent=2)
     return bundle

@@ -15,6 +15,19 @@ def test_source_srt_accepts_studio_identifiers_settings_and_decimal_separator(tm
     ]
 
 
+def test_source_srt_retains_multiline_text_and_checks_clock_fields(tmp_path):
+    import pytest
+    from hermecho.subtitle_bundle import read_source_srt
+
+    source = tmp_path / "source.srt"
+    source.write_bytes(b"\xef\xbb\xbf1\r\n00:00:00,000 --> 00:00:00.000\r\n  One\r\nTwo  \r\n")
+    assert read_source_srt(str(source)) == [{"start": 0.0, "end": 0.0, "text": "  One\nTwo  "}]
+    for invalid in ("00:60:00,000", "00:00:60.000"):
+        source.write_text(f"00:00:00,000 --> {invalid}\ntext\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="Invalid source SRT time in block 1"):
+            read_source_srt(str(source))
+
+
 def test_translation_preserves_source_no_speech_markers_without_model_requests():
     from hermecho.translation import translate_segments
     source = [{"start": 2.0, "end": 3.0, "text": "[no speech]"}]
@@ -70,6 +83,29 @@ def test_source_srt_pipeline_preserves_marker_timing_without_model_request(tmp_p
     ]
     assert [cue["text"] for cue in bundle["translation_cues"]] == ["你好", "[no speech]", "再見"]
     assert [cue["_translation_id"] for cue in translate_chunk.call_args.args[0]] == ["0", "2"]
+
+
+def test_imported_srt_resumes_across_style_changes_and_honors_force(tmp_path):
+    (tmp_path / "clip.mp4").write_bytes(b"video")
+    source = tmp_path / "captions.srt"
+    source.write_text("1\n00:00:00,500 --> 00:00:01,200\nHello\n")
+    config = PipelineConfig(
+        "clip.mp4", input_dir=str(tmp_path), output_dir=str(tmp_path / "out"),
+        source_srt=str(source), reference_file="", srt_only=True,
+    )
+    with patch("hermecho.pipeline._video_duration_seconds", return_value=2), \
+         patch("hermecho.pipeline.is_portrait_video", return_value=False), \
+         patch("hermecho.translation._translate_chunk", return_value=({"translations": {"0": "你好"}}, None)) as request:
+        process_video(config)
+        config.font_size = 24
+        process_video(config)
+        request.assert_called_once()
+        config.force = True
+        process_video(config)
+        assert request.call_count == 2
+    subtitles = list((tmp_path / "out").rglob("*_subtitles.srt"))
+    assert len(subtitles) == 3
+    assert {path.read_text() for path in subtitles} == {"1\n00:00:00,500 --> 00:00:01,200\n你好\n\n"}
 
 
 def test_pipeline_preserves_all_source_pairs_without_nontranslation_requests(tmp_path):
