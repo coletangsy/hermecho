@@ -321,3 +321,7 @@ conda run -n hermecho python -m pytest tests/ -q
 ```
 
 Local design notes and implementation plans belong under `docs/`. That directory is intentionally ignored and not tracked in Git; keep any review-ready operational guidance in this `README.md` or `AGENTS.md` instead.
+
+## Repository language
+
+Write contributor documentation, code comments, issues, commit messages, pull requests and reviews in English. Preserve the source language of transcripts and the requested language of subtitles. Check new and edited content against the [language rules](AGENTS.md#repository-language) before opening a pull request.
