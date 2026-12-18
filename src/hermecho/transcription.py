@@ -336,8 +336,19 @@ def transcribe_audio(
 
         import whisper  # type: ignore
 
+        large_v3_dir = os.getenv("HERMECHO_WHISPER_LARGE_V3_DIR")
+        load_options = {}
+        if large_v3_dir and model in {"large", "large-v3"}:
+            checkpoint = Path(large_v3_dir).expanduser() / "large-v3.pt"
+            if not checkpoint.is_file():
+                raise FileNotFoundError(
+                    f"Whisper checkpoint missing at {checkpoint}. Check the drive and "
+                    "HERMECHO_WHISPER_LARGE_V3_DIR."
+                )
+            load_options["download_root"] = str(checkpoint.parent)
+
         print(f"Loading local Whisper model ({model})...")
-        whisper_model = whisper.load_model(model)
+        whisper_model = whisper.load_model(model, **load_options)
 
         print(f"Transcribing audio locally (language: {language or 'auto'})...")
         result: Dict[str, Any] = whisper_model.transcribe(

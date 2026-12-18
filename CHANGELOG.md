@@ -4,6 +4,7 @@
 
 ### Added
 
+- Allow the local Whisper backend to load `large-v3.pt` from a configured directory, including an external drive.
 - Added merged same-repository branch cleanup with pre-delete branch checks, an explicit SHA lease, and 22 regression tests.
 
 ### Changed
