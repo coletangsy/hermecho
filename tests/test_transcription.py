@@ -93,6 +93,44 @@ class TestTranscribeAudio(unittest.TestCase):
         finally:
             os.unlink(path)
 
+    def test_whisper_loads_large_v3_aliases_from_configured_directory(self) -> None:
+        whisper = types.SimpleNamespace(load_model=MagicMock())
+        whisper.load_model.return_value.transcribe.return_value = {"segments": []}
+
+        with tempfile.TemporaryDirectory() as directory:
+            model_dir = Path(directory)
+            (model_dir / "large-v3.pt").touch()
+            audio_path = model_dir / "audio.mp3"
+            audio_path.touch()
+
+            with patch.dict(sys.modules, {"whisper": whisper}), \
+                patch.dict(os.environ, {"HERMECHO_WHISPER_LARGE_V3_DIR": directory}):
+                for model in ("large", "large-v3", "base"):
+                    with self.subTest(model=model):
+                        whisper.load_model.reset_mock()
+                        result = transcribe_audio(str(audio_path), model, None, backend="whisper")
+
+                        self.assertEqual(result, [])
+                        if model == "base":
+                            whisper.load_model.assert_called_once_with(model)
+                        else:
+                            whisper.load_model.assert_called_once_with(model, download_root=directory)
+
+    def test_whisper_reports_missing_configured_large_v3_before_loading(self) -> None:
+        whisper = types.SimpleNamespace(load_model=MagicMock())
+
+        with tempfile.TemporaryDirectory() as directory:
+            audio_path = Path(directory) / "audio.mp3"
+            audio_path.touch()
+
+            with patch.dict(sys.modules, {"whisper": whisper}), \
+                patch.dict(os.environ, {"HERMECHO_WHISPER_LARGE_V3_DIR": directory}), \
+                patch("builtins.print") as output:
+                self.assertIsNone(transcribe_audio(str(audio_path), "large", None, backend="whisper"))
+
+            whisper.load_model.assert_not_called()
+            self.assertIn(str(Path(directory) / "large-v3.pt"), str(output.call_args))
+
     def test_mlx_large_models_use_large_v3_and_normalise_segments_and_words(self) -> None:
         mlx_result = {
             "language": "ko",

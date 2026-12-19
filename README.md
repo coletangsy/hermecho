@@ -49,6 +49,17 @@ conda run -n hermecho python -m pip install -e ".[dev]"
 conda run -n hermecho python --version
 ```
 
+To use an existing PyTorch Whisper checkpoint on another drive, set
+`HERMECHO_WHISPER_LARGE_V3_DIR` in the environment or in the CLI's `.env`:
+
+```dotenv
+HERMECHO_WHISPER_LARGE_V3_DIR="/path/to/whisper"
+```
+
+Place `large-v3.pt` inside that directory. The local Whisper backend uses it
+for `--model large` and `--model large-v3`, and reports the expected path
+if the checkpoint is unavailable. Other model sizes use Whisper's default cache.
+
 On Apple Silicon, install the optional MLX Whisper runtime to try the large-v3
 candidate backend:
 
