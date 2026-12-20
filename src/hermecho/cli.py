@@ -119,9 +119,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if not is_ffmpeg_installed():
         print("Error: ffmpeg is not installed. Please install it to proceed.")
         print("On macOS, you can use Homebrew: brew install ffmpeg")
-        return
+        raise SystemExit(1)
 
-    process_video(config_from_args(parse_args(argv)))
+    if not process_video(config_from_args(parse_args(argv))):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

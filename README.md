@@ -171,8 +171,11 @@ hermecho clip.mp4 --input_dir ./videos --output_dir ./exports
 For agent-operated jobs, use [run-hermecho-job](.agents/skills/run-hermecho-job/SKILL.md).
 Monitoring an existing session does not launch another process. Transcribe-only
 runs using a local backend do not need translation credentials or Locked Terms; translated and MLX
-comparison runs validate both before starting. Verify the expected artifacts
-and gate reports even when the CLI exits with status zero.
+comparison runs validate both before starting.
+
+All three entrypoints exit with status zero on success and nonzero on failure.
+A blocked video stage emits a `HERMECHO_PROGRESS` error without a completion event
+and exits with status 1. Verify the expected artifacts and gate reports even on success.
 
 The full pipeline is:
 
@@ -305,6 +308,8 @@ Run `hermecho --help` for the full list.
 | `--force` | Recompute all stages instead of reusing completed checkpoints. |
 
 ## Outputs and resume
+
+Video jobs extract audio into a private temporary directory for each run. Cleanup removes only that directory and preserves any MP3 beside the input video.
 
 Hermecho writes timestamped files under `output/<video_basename>/`. Each generation has a `YYYYMMDD_HHMMSS` timestamp and a unique suffix.
 

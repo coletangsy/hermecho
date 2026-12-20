@@ -31,7 +31,7 @@ The installed command runs `src/hermecho/cli.py`. The compatibility entry point 
 
 | Responsibility | Modules |
 | --- | --- |
-| CLI and orchestration | `cli.py` uses the defaults from `PipelineConfig` in `pipeline.py`, with a CLI-specific font directory. The pipeline selects the input path and coordinates progress through `progress.py`. |
+| CLI and orchestration | `cli.py` uses the defaults from `PipelineConfig` in `pipeline.py`, with a CLI-specific font directory. The pipeline owns a temporary directory for each video job, passes a fresh MP3 path to FFmpeg, and removes the directory on exit. It selects the input path and coordinates progress through `progress.py`. |
 | Transcription | `transcription.py` selects the backend and runs local Whisper or MLX. `openrouter_transcription.py` manages remote chunks, timestamp recovery and request accounting. |
 | Source timing | `sentence_first.py` validates Source Words and groups them into sentences. `subtitle_bundle.py` reads imported SRT cues directly, preserving their boundaries. |
 | Translation | `prompts.py` builds requests. `translation.py` validates translated IDs and Locked Terms, retries rejected entries and restores markers. `utils.py` loads reference material and provides shared validators. |
@@ -46,4 +46,4 @@ Boundary review, Fit Repair and Alignment remain available as standalone helpers
 - `openrouter_asr_evaluation.py` uses the transcription and media helpers to produce separate review artifacts under its own spending limit.
 - Invalid word timings, missing anchors, malformed responses, authentication failures, and missing credentials block the relevant path. Do not invent a local fallback for a request that explicitly requires remote evidence.
 - `ffmpeg` with subtitle filter support is required for burn-in. Keep `.env`, model weights, media, and generated output local.
-- Run `pytest -q` and inspect the expected artifacts even when the CLI exits successfully. Some blocked stages report an error through progress events and return normally.
+- Run `pytest -q` and inspect the expected artifacts even when the CLI exits successfully. `process_video` returns a boolean completion result. The CLI exits with status 1 when a stage returns failure. Unhandled exceptions still propagate.

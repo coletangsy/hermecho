@@ -156,15 +156,14 @@ def is_portrait_video(video_path: str) -> bool:
     return height > width
 
 
-def extract_audio(video_path: str) -> Optional[str]:
-    """Extract the audio to a sibling MP3, returning None on failure."""
+def extract_audio(video_path: str, audio_path: str) -> Optional[str]:
+    """Extract audio to a new caller-owned MP3, returning None on failure."""
     print("Extracting audio from video...")
     if not os.path.exists(video_path):
         print(f"Error: Video file not found at {video_path}")
         return None
 
-    audio_path = os.path.splitext(video_path)[0] + ".mp3"
-    command = ["ffmpeg", "-i", video_path, "-q:a", "0", "-map", "a", "-y", audio_path]
+    command = ["ffmpeg", "-i", video_path, "-q:a", "0", "-map", "a", "-n", audio_path]
     try:
         subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     except FileNotFoundError:

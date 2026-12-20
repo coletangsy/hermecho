@@ -147,7 +147,7 @@ def test_pipeline_repairs_cached_mlx_words_and_reuses_the_repaired_checkpoint():
         checkpoint.save_transcription(fingerprint, original)
         config = PipelineConfig("clip.mp4", input_dir=directory, output_dir=directory, language="ko", srt_only=True,
                                 transcription_backend="mlx", stage_cooldown=0)
-        def extract(_video):
+        def extract(_video, _destination: str):
             audio.write_bytes(b"audio")
             return str(audio)
         with patch("hermecho.pipeline.validate_mlx_backend", return_value=None), \

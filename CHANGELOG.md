@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Return a nonzero CLI exit status when FFmpeg is unavailable or a pipeline stage blocks delivery.
+- Isolate extracted audio per run so processing or resuming a video preserves existing MP3 files beside it.
+
 ### Added
 
 - Allow the local Whisper backend to load `large-v3.pt` from a configured directory, including an external drive.
