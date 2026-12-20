@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Separated word timing validation and assembly from provider requests while keeping existing imports and checkpoint formats.
+
 ### Fixed
 
 - Return a nonzero CLI exit status when FFmpeg is unavailable or a pipeline stage blocks delivery.
