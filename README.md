@@ -306,6 +306,8 @@ Run `hermecho --help` for the full list.
 
 ## Outputs and resume
 
+Video jobs extract audio into a private temporary directory for each run. Cleanup removes only that directory and preserves any MP3 beside the input video.
+
 Hermecho writes timestamped files under `output/<video_basename>/`. Each generation has a `YYYYMMDD_HHMMSS` timestamp and a unique suffix.
 
 - `--transcribe-only` writes `*_transcript.srt` and stops.

@@ -200,7 +200,7 @@ class TestPipelineOrchestration(unittest.TestCase):
         )
         audio_paths = []
 
-        def extract_audio(_video_path: str) -> str:
+        def extract_audio(_video_path: str, _destination: str) -> str:
             path = self._checkpoint_audio(b"same-audio")
             audio_paths.append(path)
             return path

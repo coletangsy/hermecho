@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -137,13 +138,13 @@ def _process_video(config: PipelineConfig) -> None:
         os.path.join(output_dir, ".hermecho-checkpoint.json")
     )
     emit_progress("audio_extraction", "running", "Extracting audio")
-    audio_path = extract_audio(video_path)
-    if not audio_path:
-        emit_progress("audio_extraction", "error", "Audio extraction failed")
-        return
-    emit_progress("audio_extraction", "complete", "Audio extracted", detail=audio_path)
+    with tempfile.TemporaryDirectory(prefix="hermecho-") as audio_dir:
+        audio_path = extract_audio(video_path, os.path.join(audio_dir, "audio.mp3"))
+        if not audio_path:
+            emit_progress("audio_extraction", "error", "Audio extraction failed")
+            return
+        emit_progress("audio_extraction", "complete", "Audio extracted", detail=audio_path)
 
-    try:
         next_stage("Transcribing Audio")
         emit_progress("transcription", "running", "Transcribing audio")
         result = _transcribe(config, transcription_backend, audio_path, checkpoint_store)
@@ -228,9 +229,6 @@ def _process_video(config: PipelineConfig) -> None:
             next_stage("Burning Subtitles into Video")
             _burn_translation(config, video_path, base, cues, duration)
         emit_progress("completion", "complete", "Hermecho pipeline completed", pct=100)
-    finally:
-        if os.path.exists(audio_path):
-            os.remove(audio_path)
 
 
 def _process_source_srt(config: PipelineConfig) -> None:

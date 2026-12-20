@@ -31,7 +31,7 @@ The installed command runs `src/hermecho/cli.py`. The compatibility entry point 
 
 | Responsibility | Modules |
 | --- | --- |
-| CLI and orchestration | `cli.py` uses the defaults from `PipelineConfig` in `pipeline.py`, with a CLI-specific font directory. The pipeline selects the input path and coordinates progress through `progress.py`. |
+| CLI and orchestration | `cli.py` uses the defaults from `PipelineConfig` in `pipeline.py`, with a CLI-specific font directory. The pipeline owns a temporary directory for each video job, passes a fresh MP3 path to FFmpeg, and removes the directory on exit. It selects the input path and coordinates progress through `progress.py`. |
 | Transcription | `transcription.py` selects the backend and runs local Whisper or MLX. `openrouter_transcription.py` manages remote chunks, timestamp recovery and request accounting. |
 | Source timing | `sentence_first.py` validates Source Words and groups them into sentences. `subtitle_bundle.py` reads imported SRT cues directly, preserving their boundaries. |
 | Translation | `prompts.py` builds requests. `translation.py` validates translated IDs and Locked Terms, retries rejected entries and restores markers. `utils.py` loads reference material and provides shared validators. |
