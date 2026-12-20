@@ -38,7 +38,7 @@ Use [README.md](../../../README.md) and each command's `--help` as the current s
 
 ## Verify a standard run
 
-Compare the output inventory from before and after the run; do not select an artifact only because it is the newest unrelated file. Exit status zero alone is insufficient: some CLI failure paths print an error and return normally. Require the expected artifacts and gate results below.
+Compare the output inventory from before and after the run; do not select an artifact only because it is the newest unrelated file. Treat a nonzero exit as failure. On success, verify the expected artifacts and gate results below.
 
 - Transcribe-only: require a non-empty `*_transcript.srt`.
 - SRT-only: require a non-empty `*_subtitles.srt` and matching `*_delivery_gate.txt`.

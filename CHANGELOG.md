@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Return a nonzero CLI exit status when FFmpeg is unavailable or a pipeline stage blocks delivery.
 - Isolate extracted audio per run so processing or resuming a video preserves existing MP3 files beside it.
 
 ### Added

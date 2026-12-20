@@ -30,9 +30,9 @@ def test_private_audio_cleanup_and_resume(tmp_path, failure):
     with patch("hermecho.video_processing.subprocess.run", side_effect=ffmpeg), \
          patch("hermecho.pipeline.transcribe_audio",
                return_value=None if failure == "transcription" else segments) as transcribe:
-        process_video(config)
+        assert process_video(config) is (failure is None)
         if failure is None:
-            process_video(config)
+            assert process_video(config)
     assert transcribe.call_count == (0 if failure == "extraction" else 1)
     assert sibling.read_bytes() == b"original"
     assert len(paths) == (2 if failure is None else 1)

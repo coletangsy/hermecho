@@ -94,17 +94,17 @@ def _stage_cooldown(seconds: int) -> None:
         time.sleep(1)
 
 
-def process_video(config: PipelineConfig) -> None:
-    """Run one generation with isolated application request accounting."""
+def process_video(config: PipelineConfig) -> bool:
+    """Return True on completion and False when a stage blocks the job."""
     with track_translation_requests():
-        _process_video(config)
+        return _process_video(config)
 
 
-def _process_video(config: PipelineConfig) -> None:
+def _process_video(config: PipelineConfig) -> bool:
     """Run the configured Hermecho video translation pipeline."""
     if config.source_srt:
         _process_source_srt(config)
-        return
+        return True
     comparison_evidence_dir = os.path.join(config.output_dir, "asr-comparison")
     transcription_backend = resolve_transcription_backend(
         config.transcription_backend,
@@ -115,7 +115,7 @@ def _process_video(config: PipelineConfig) -> None:
     if error:
         print(f"Error: {error}")
         emit_progress("transcription", "error", error)
-        return
+        return False
 
     total_stages = 3 if config.transcribe_only else 4
     if not config.transcribe_only and not config.srt_only:
@@ -142,14 +142,14 @@ def _process_video(config: PipelineConfig) -> None:
         audio_path = extract_audio(video_path, os.path.join(audio_dir, "audio.mp3"))
         if not audio_path:
             emit_progress("audio_extraction", "error", "Audio extraction failed")
-            return
+            return False
         emit_progress("audio_extraction", "complete", "Audio extracted", detail=audio_path)
 
         next_stage("Transcribing Audio")
         emit_progress("transcription", "running", "Transcribing audio")
         result = _transcribe(config, transcription_backend, audio_path, checkpoint_store)
         if result is None:
-            return
+            return False
         transcription_segments, transcription_fingerprint = result
         emit_progress(
             "transcription", "complete", "Audio transcribed",
@@ -168,13 +168,13 @@ def _process_video(config: PipelineConfig) -> None:
             _write_srt(transcript, base + "_transcript.srt", "source_srt_write", "transcript")
             print("Transcribe-only mode: done (no translation or burn-in).")
             emit_progress("completion", "complete", "Hermecho pipeline completed", pct=100)
-            return
+            return True
 
         reference = load_reference_material(config.reference_file)
         locked_terms = load_locked_terms(config.locked_terms_file)
         if locked_terms is None:
             emit_progress("translation_gate", "error", "Locked Terms configuration is invalid")
-            return
+            return False
 
         timing_diagnostics = diagnose_source_word_timing(transcription_segments)
         try:
@@ -184,7 +184,7 @@ def _process_video(config: PipelineConfig) -> None:
         except SentenceFirstError as error:
             print(f"Sentence-first delivery blocked: {error}")
             emit_progress("subtitle_delivery", "error", str(error))
-            return
+            return False
         _print_segments("Source Sentences", source)
 
         base = _output_base(output_dir, video_name)
@@ -199,7 +199,7 @@ def _process_video(config: PipelineConfig) -> None:
         if translated is None:
             print("Translation Gate blocked final SRT/video delivery.")
             emit_progress("translation", "error", "Translation Gate blocked final SRT/video delivery")
-            return
+            return False
 
         emit_progress(
             "translation", "complete", "Translation completed",
@@ -229,6 +229,7 @@ def _process_video(config: PipelineConfig) -> None:
             next_stage("Burning Subtitles into Video")
             _burn_translation(config, video_path, base, cues, duration)
         emit_progress("completion", "complete", "Hermecho pipeline completed", pct=100)
+        return True
 
 
 def _process_source_srt(config: PipelineConfig) -> None:
