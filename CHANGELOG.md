@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Moved owner assignment and merged remote branch cleanup from GitHub Actions to local commands.
 - Separated word timing validation and assembly from provider requests while keeping existing imports and checkpoint formats.
 
 ### Fixed
