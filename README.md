@@ -329,7 +329,9 @@ short name inside another name or an ordinary word can trigger a lock.
 Use `--reference_file` for contextual Markdown guidance such as short names,
 possible transcription errors and song titles. Include examples of when a
 spelling applies and when it has an ordinary meaning. The prompt asks the
-model to preserve short forms and avoid guessing identities. Only locked
+model to preserve short forms and keep names consistent across transcription
+variants while the same person is being discussed. Include counterexamples
+where a change of subject points to a different person. Only locked
 terms receive mandatory wording checks. The default `references/tripleS.md`
 is local and untracked. A missing file produces a warning and translation
 continues without it. Its contents are sent to the translation provider

@@ -41,6 +41,22 @@ class TestTranslation(unittest.TestCase):
         request.assert_called_once()
         self.assertEqual([segment["text"] for segment in result], expected)
 
+    def test_name_variants_use_context_without_a_global_replacement(self) -> None:
+        reference = "설린 is Sullin. 설리 can refer to Sulli in a different discussion."
+        source = ["설린이 왔어요.", "설리가 웃어요.", "이제 f(x) 설리 얘기예요."]
+        with patch("hermecho.translation._request_json_translation") as request:
+            _translate_chunk(
+                [{"text": text} for text in source], "zh-Hant", "test-model", reference, {},
+                load_locked_terms("references/locked_terms.json"),
+            )
+
+        prompt = request.call_args.args[0]
+        self.assertIn("across transcription variants", prompt)
+        self.assertIn("when the subject changes", prompt)
+        self.assertIn(reference, prompt)
+        self.assertNotIn('"설리":', prompt)
+        self.assertIn(json.dumps({"segments": dict(enumerate(source))}, ensure_ascii=False), prompt)
+
     def test_locked_terms_normalize_whitespace_before_enforcement(self) -> None:
         with tempfile.NamedTemporaryFile(
             mode="w",
