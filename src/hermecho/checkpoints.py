@@ -211,6 +211,29 @@ def write_checkpoint(path: str, state: Dict[str, Any]) -> None:
             os.unlink(temporary_path)
 
 
+def load_gpt_text(path: str, fingerprint: str) -> Optional[str]:
+    """Validate even stale text before allowing a potentially billable cache miss."""
+    if not os.path.exists(path):
+        return None
+    invalid = "Invalid GPT-Transcribe checkpoint. Use --force to upload again."
+    try:
+        with open(path, encoding="utf-8") as handle:
+            record = json.load(handle)
+    except ValueError as error:
+        raise ValueError(invalid) from error
+    if not isinstance(record, dict) or not isinstance(record.get("fingerprint"), str):
+        raise ValueError(invalid)
+    text = record.get("text")
+    if not isinstance(text, str) or not text.strip() or record.get("digest") != fingerprint_data(text):
+        raise ValueError(invalid)
+    return text if record["fingerprint"] == fingerprint else None
+
+
+def save_gpt_text(path: str, fingerprint: str, text: str) -> None:
+    """Keep the paid transcript recoverable independently of local alignment."""
+    write_checkpoint(path, {"fingerprint": fingerprint, "text": text, "digest": fingerprint_data(text)})
+
+
 class CheckpointStore:
     """Validate records on file load and before saving, and return independent copies."""
 

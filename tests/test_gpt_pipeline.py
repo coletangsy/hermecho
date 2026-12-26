@@ -128,6 +128,41 @@ class TestGptPipeline(unittest.TestCase):
         self.assertFalse(cli.process_video(self.config))
         self.remote.assert_called_once()
 
+    def test_damaged_checkpoint_blocks_even_after_prompt_change_until_forced(self):
+        self.assertTrue(cli.process_video(self.config))
+        path = self.output / ".gpt-transcribe.json"
+        saved = json.loads(path.read_text())
+        self.assertEqual(set(saved), {"fingerprint", "text", "digest"})
+        damaged = {**saved, "digest": "invalid"}
+        path.write_text(json.dumps(damaged))
+        self.config.transcription_prompt = "new context"
+        self.assertFalse(cli.process_video(self.config))
+        self.remote.assert_called_once()
+        self.assertEqual(json.loads(path.read_text()), damaged)
+        self.config.force = True
+        self.assertTrue(cli.process_video(self.config))
+        self.assertEqual(self.remote.call_count, 2)
+        self.assertNotEqual(json.loads(path.read_text())["fingerprint"], saved["fingerprint"])
+
+    def test_only_scores_below_reported_threshold_are_weak(self):
+        cues = [
+            {"start": i, "end": i + 1, "text": "test", "match": score}
+            for i, score in enumerate((0.649, 0.65, 0.651))
+        ]
+        with patch.object(pipeline, "align_transcript", return_value=cues):
+            self.assertTrue(cli.process_video(self.config))
+        report = json.loads(next(self.output.glob("*_alignment.json")).read_text())
+        self.assertEqual(report["weak_below"], 0.65)
+        self.assertEqual(report["cues"], cues)
+        self.config.transcribe_only = False
+        self.config.srt_only = True
+        self.translate.return_value = cues
+        with patch.object(pipeline, "align_transcript", return_value=cues):
+            self.assertTrue(cli.process_video(self.config))
+        bundle = json.loads(next(self.output.glob("*_bundle.json")).read_text())
+        warnings = bundle["source_timing_diagnostics"]
+        self.assertEqual([(w["code"], w["start"]) for w in warnings], [("weak_alignment", 0)])
+
     def test_provider_error_never_delivers_local_transcript(self):
         self.remote.side_effect = RuntimeError("request failed")
         self.assertFalse(cli.process_video(self.config))

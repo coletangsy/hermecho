@@ -13,7 +13,7 @@ from typing import Any, Optional
 
 from tqdm import trange
 
-from .checkpoints import CheckpointStore, fingerprint_data, fingerprint_file, write_checkpoint
+from .checkpoints import CheckpointStore, fingerprint_data, fingerprint_file, load_gpt_text, save_gpt_text
 from .gpt_alignment import align_transcript, validate_timing
 from .gpt_transcription import GPT_TRANSCRIPTION_MODEL, detect_silences, transcribe_gpt
 from .openrouter_transcription import (
@@ -385,38 +385,26 @@ def _align_gpt(
         "language": config.language, "keywords": keywords, "prompt": config.transcription_prompt,
     })
     path = os.path.join(output_dir, ".gpt-transcribe.json")
-    text = None
-    if not config.force and os.path.exists(path):
-        invalid = "Invalid GPT-Transcribe checkpoint. Use --force to upload again."
-        try:
-            with open(path, encoding="utf-8") as handle:
-                record = json.load(handle)
-        except ValueError as error:
-            raise ValueError(invalid) from error
-        if not isinstance(record, dict) or not isinstance(record.get("fingerprint"), str):
-            raise ValueError(invalid)
-        cached = record.get("text")
-        if not isinstance(cached, str) or not cached.strip() or record.get("digest") != fingerprint_data(cached):
-            raise ValueError(invalid)
-        if record["fingerprint"] == key:
-            text = cached
-            print("Reusing GPT-Transcribe text checkpoint.")
+    text = None if config.force else load_gpt_text(path, key)
     if text is None:
         text = transcribe_gpt(audio_path, config.language, keywords, config.transcription_prompt)
-        write_checkpoint(path, {"fingerprint": key, "text": text, "digest": fingerprint_data(text)})
+        save_gpt_text(path, key, text)
+    else:
+        print("Reusing GPT-Transcribe text checkpoint.")
     return align_transcript(text, segments, silences)
 
 
 def _report_alignment(base: str, cues: list[dict]) -> list[SourceTimingDiagnostic]:
+    weak_below = 0.65
     findings = [
         SourceTimingDiagnostic("weak_alignment", cue["start"], cue["end"],
                                f"Cue {i}: {cue['match']:.0%} text match with local Whisper.")
-        for i, cue in enumerate(cues, 1) if cue["match"] < 0.65
+        for i, cue in enumerate(cues, 1) if cue["match"] < weak_below
     ]
     path = base + "_alignment.json"
     with open(path, "w", encoding="utf-8") as handle:
         json.dump({"text_model": GPT_TRANSCRIPTION_MODEL, "timing": "estimated-mlx-large-v3-silence",
-                   "weak_below": 0.65, "cues": cues}, handle, ensure_ascii=False, allow_nan=False, indent=2)
+                   "weak_below": weak_below, "cues": cues}, handle, ensure_ascii=False, allow_nan=False, indent=2)
     print(f"Estimated MLX caption timing. Review {len(findings)} weak matches in {path}")
     return findings
 

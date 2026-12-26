@@ -10,7 +10,10 @@ Only explicit `--transcription-backend gpt-transcribe` enables OpenAI audio uplo
 The pipeline validates local MLX timing and runs FFmpeg silence detection first.
 `gpt_transcription.py` sends audio and optional hints directly to OpenAI.
 The atomic `.gpt-transcribe.json` text checkpoint is independent of MLX timing,
-grouping and translation. `gpt_alignment.py` matches normalized characters in
+grouping and translation. `checkpoints.py` validates the stored text and digest
+before comparing request fingerprints. A damaged record blocks a new upload
+even when hints have changed, unless the operator explicitly uses `--force`.
+`gpt_alignment.py` matches normalized characters in
 order and uses pauses to estimate cue boundaries while retaining the GPT wording.
 These cues bypass word-based grouping. The alignment report retains match scores
 and the translated bundle has empty word evidence and warns on weak matches.
