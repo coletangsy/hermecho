@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import unicodedata
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -22,6 +23,20 @@ MAX_TOKENS_PER_CUE = 28
 MIN_CUE_DURATION = 1.15
 
 __all__ = ["align_transcript", "validate_timing"]
+
+
+@dataclass(frozen=True)
+class _Boundary:
+    """Timing at a token boundary used by the cue partitioner.
+
+    ``end_time`` is the latest time a cue ending at this boundary may use.
+    ``start_time`` is the earliest time a cue starting at this boundary may use.
+    ``gap`` is the pause between those two edges.
+    """
+
+    end_time: float
+    start_time: float
+    gap: float
 
 
 def align_transcript(
@@ -66,8 +81,8 @@ def align_transcript(
     path = _cue_path(tokens, cuts)
     cues = [
         {
-            "start": cuts[start][1],
-            "end": cuts[end][0],
+            "start": cuts[start].start_time,
+            "end": cuts[end].end_time,
             "text": " ".join(tokens[start:end]),
             "match": round(
                 sum(span["hits"] for span in spans[start:end])
@@ -269,22 +284,20 @@ def _boundary_candidates(
     tokens: list[str],
     spans: list[dict[str, Any]],
     words: list[dict[str, Any]],
-) -> dict[int, tuple[float, float, float]]:
-    def right(index: int) -> int:
-        return next(
-            (span["first"] for span in spans[index:] if span["hits"]),
-            len(words) - 1,
-        )
+) -> dict[int, _Boundary]:
+    """Anchor unmatched tokens to the nearest timed words on either side."""
+    next_first = [len(words) - 1] * (len(spans) + 1)
+    for index in range(len(spans) - 1, -1, -1):
+        span = spans[index]
+        next_first[index] = span["first"] if span["hits"] else next_first[index + 1]
 
-    def left(index: int) -> int:
-        return next(
-            (span["last"] for span in reversed(spans[:index]) if span["hits"]),
-            0,
-        )
-
-    cuts: dict[int, tuple[float, float, float]] = {0: (0.0, words[0]["start"], 0.0)}
+    cuts = {0: _Boundary(0.0, words[0]["start"], 0.0)}
+    left_word = 0
     for index in range(1, len(tokens)):
-        left_word, right_word = left(index), right(index)
+        previous = spans[index - 1]
+        if previous["hits"]:
+            left_word = previous["last"]
+        right_word = next_first[index]
         if left_word >= right_word:
             continue
         if not spans[index]["hits"] and (
@@ -294,7 +307,7 @@ def _boundary_candidates(
             continue
         left_edge = words[left_word]["end"]
         right_edge = words[right_word]["start"]
-        if not spans[index - 1]["hits"] and right_word > left_word + 1:
+        if not previous["hits"] and right_word > left_word + 1:
             if (
                 index > 1
                 and tokens[index - 1][-1] in ",…"
@@ -305,25 +318,25 @@ def _boundary_candidates(
             left_edge = words[right_word - 1]["end"]
         if right_edge < left_edge:
             continue
-        cuts[index] = (left_edge, right_edge, right_edge - left_edge)
-    cuts[len(tokens)] = (words[-1]["end"], words[-1]["end"], 0.0)
+        cuts[index] = _Boundary(left_edge, right_edge, right_edge - left_edge)
+    cuts[len(tokens)] = _Boundary(words[-1]["end"], words[-1]["end"], 0.0)
     return cuts
 
 
 def _cue_path(
     tokens: list[str],
-    cuts: dict[int, tuple[float, float, float]],
+    cuts: dict[int, _Boundary],
 ) -> list[tuple[int, int]]:
     best: dict[int, tuple[float, list[tuple[int, int]]]] = {0: (0, [])}
-    for end, (end_time, _unused, gap) in cuts.items():
+    for end, boundary in cuts.items():
         if not end:
             continue
         candidates: list[tuple[float, list[tuple[int, int]]]] = []
-        for start in reversed(list(best)):
+        for start in reversed(best):
             if end - start > MAX_TOKENS_PER_CUE:
                 break
-            start_time = cuts[start][1]
-            elapsed = end_time - start_time
+            start_time = cuts[start].start_time
+            elapsed = boundary.end_time - start_time
             if elapsed <= 0:
                 continue
             sentence = " ".join(tokens[start:end])
@@ -336,9 +349,9 @@ def _cue_path(
                 + max(0, len(sentence) - 33) ** 2 * 0.08
             )
             loss += sum(
-                4 * min(cuts[boundary][2] - 0.4, 3)
-                for boundary in range(start + 1, end)
-                if boundary in cuts and cuts[boundary][2] > 0.55
+                4 * min(cuts[inner].gap - 0.4, 3)
+                for inner in range(start + 1, end)
+                if inner in cuts and cuts[inner].gap > 0.55
             )
             loss += sum(4.3 for token in tokens[start : end - 1] if token[-1] in ".!?…")
             loss += max(0, len(sentence) - elapsed * 10) * 0.48
@@ -348,7 +361,8 @@ def _cue_path(
                 loss += 3
             if sentence.endswith(("니까", "고요", "는데", "하고", "어도", "해서", "으로", "려면", "지만")):
                 loss -= 1.1
-            loss += 0 if stop or gap > 0.5 else 0.8 if sentence.endswith(",") or gap > 0.22 else 2
+            if not stop and boundary.gap <= 0.5:
+                loss += 0.8 if sentence.endswith(",") or boundary.gap > 0.22 else 2
             candidates.append((best[start][0] + loss, best[start][1] + [(start, end)]))
         if candidates:
             best[end] = min(candidates)

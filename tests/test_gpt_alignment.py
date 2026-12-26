@@ -1,7 +1,12 @@
 import unittest
 from unittest.mock import patch
 
-from hermecho.gpt_alignment import align_transcript, validate_timing
+from hermecho.gpt_alignment import (
+    _Boundary,
+    _boundary_candidates,
+    align_transcript,
+    validate_timing,
+)
 
 
 def _segments() -> list[dict]:
@@ -67,6 +72,24 @@ class TestGptAlignment(unittest.TestCase):
         cues = align_transcript("hello world. bye now.", _segments(), [(0, 0.8), (3.8, 5)])
         self.assertEqual(cues[0]["start"], 0.68)
         self.assertAlmostEqual(cues[-1]["end"], 4.15)
+
+    def test_unmatched_punctuation_uses_nearest_anchors(self) -> None:
+        tokens = ["one.", "filler,", "filler", "two."]
+        spans = [
+            {"chars": 3, "hits": 3, "first": 0, "last": 0},
+            {"chars": 6, "hits": 0, "first": None, "last": None},
+            {"chars": 6, "hits": 0, "first": None, "last": None},
+            {"chars": 3, "hits": 3, "first": 1, "last": 1},
+        ]
+        words = [
+            {"word": "one", "start": 0.0, "end": 1.0},
+            {"word": "two", "start": 2.0, "end": 3.0},
+        ]
+
+        cuts = _boundary_candidates(tokens, spans, words)
+
+        self.assertEqual(cuts[3], _Boundary(1.0, 2.0, 1.0))
+        self.assertEqual(cuts[4], _Boundary(3.0, 3.0, 0.0))
 
     def test_alignment_limits_are_checked_before_large_work(self) -> None:
         with patch("hermecho.gpt_alignment.MAX_STREAM_CHARACTERS", 2):
