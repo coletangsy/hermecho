@@ -291,8 +291,19 @@ timestamps also block recovery rather than dropping their text.
 For translated runs, `--locked-terms-file` is required and defaults to
 `references/locked_terms.json`. It is a machine-readable JSON source-to-target
 mapping enforced by the Translation Gate; a missing or invalid mapping blocks
-translation and final SRT/MP4 delivery. `--reference_file` remains separate
-Markdown prompt context. The Translation Gate accepts nonempty translations
+translation and final SRT/MP4 delivery. The gate checks for substrings, so a
+short name inside another name or an ordinary word can trigger a lock.
+
+Use `--reference_file` for contextual Markdown guidance such as short names,
+possible transcription errors and song titles. Include examples of when a
+spelling applies and when it has an ordinary meaning. The prompt asks the
+model to preserve short forms and avoid guessing identities. Only locked
+terms receive mandatory wording checks. The default `references/tripleS.md`
+is local and untracked. A missing file produces a warning and translation
+continues without it. Its contents are sent to the translation provider
+when translating. Changing the reference invalidates cached translations.
+
+The Translation Gate accepts nonempty translations
 even when they omit source sentence terminal punctuation. Every accepted translation
 is attached to its original Source Sentence without splitting, merging, wrapping,
 or timing adjustment. Quality findings are warnings. Missing translations or

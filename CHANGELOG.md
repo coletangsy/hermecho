@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Ask the translator to preserve short names and resolve ambiguous names and titles in context. Custom references no longer receive built-in tripleS name examples.
 - Moved owner assignment and merged remote branch cleanup from GitHub Actions to local commands.
 - Separated word timing validation and assembly from provider requests while keeping existing imports and checkpoint formats.
 

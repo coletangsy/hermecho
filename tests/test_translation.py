@@ -23,6 +23,24 @@ class TestTranslation(unittest.TestCase):
 
         self.assertEqual(locked_terms["트리플에스"], "tripleS")
 
+    def test_contextual_names_do_not_force_partial_matches_through_the_gate(self) -> None:
+        source = ["린이랑", "설린이", "혜린이", "눌린", "걸린", "유연해"]
+        expected = ["和 Lynn", "Sullin", "HyeRin", "被壓住的", "掛著的", "很靈活"]
+        response = {"translations": {str(i): text for i, text in enumerate(expected)}}
+        with patch(
+            "hermecho.translation._request_json_translation", return_value=(response, None)
+        ) as request, patch("hermecho.translation.time.sleep"):
+            result = translate_segments(
+                [{"start": i, "end": i + 1, "text": text} for i, text in enumerate(source)],
+                target_language="Traditional Chinese (Taiwan)",
+                translation_model="test-model",
+                reference_material="린 may refer to Lynn when addressing a person.",
+                locked_terms=load_locked_terms("references/locked_terms.json"),
+            )
+
+        request.assert_called_once()
+        self.assertEqual([segment["text"] for segment in result], expected)
+
     def test_locked_terms_normalize_whitespace_before_enforcement(self) -> None:
         with tempfile.NamedTemporaryFile(
             mode="w",
@@ -561,7 +579,7 @@ class TestTranslation(unittest.TestCase):
         with patch(
             "hermecho.translation._request_json_translation",
             return_value=({"translations": {"0": "短句。"}}, None),
-        ):
+        ) as request:
             repaired = fit_repair_translation_sentence(
                 {"source_text": "안녕하세요.", "text": "這是一段過長的翻譯。"},
                 target_language="Traditional Chinese (Taiwan)",
@@ -572,6 +590,7 @@ class TestTranslation(unittest.TestCase):
             )
 
         self.assertEqual(repaired, "短句。")
+        self.assertIn("Keep the accepted names and titles", request.call_args.args[0])
 
     def test_source_boundary_review_uses_one_batch_request(self) -> None:
         response = {"decisions": [{"boundary_index": 0, "merge": True}]}
