@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Keep established names consistent across transcription variants while allowing a change of subject.
 - Limit the MLX free-buffer cache during transcription and timing repair to reduce memory pressure on long recordings.
 - Return a nonzero CLI exit status when FFmpeg is unavailable or a pipeline stage blocks delivery.
 - Isolate extracted audio per run so processing or resuming a video preserves existing MP3 files beside it.
