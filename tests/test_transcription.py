@@ -6,11 +6,12 @@ import types
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from hermecho.checkpoints import CheckpointStore
 from hermecho.transcription import (
     _normalise_mlx_result,
+    _transcribe_with_mlx,
     resolve_transcription_backend,
     transcribe_audio,
     validate_mlx_backend,
@@ -18,6 +19,11 @@ from hermecho.transcription import (
 
 
 class TestTranscribeAudio(unittest.TestCase):
+    def setUp(self) -> None:
+        self.mlx_core = MagicMock()
+        self.mlx_core.set_cache_limit.return_value = 4 * 1024**3
+        self.fake_mlx_package = types.SimpleNamespace(core=self.mlx_core)
+
     def test_mlx_validation_does_not_import_native_runtime(self) -> None:
         with patch("platform.system", return_value="Darwin"), \
             patch("platform.machine", return_value="arm64"), \
@@ -167,6 +173,7 @@ class TestTranscribeAudio(unittest.TestCase):
                 patch.dict(
                     sys.modules,
                     {
+                        "mlx": self.fake_mlx_package,
                         "mlx_whisper": fake_mlx,
                         "huggingface_hub": fake_huggingface_hub,
                     },
@@ -175,6 +182,7 @@ class TestTranscribeAudio(unittest.TestCase):
                 for model in ("large", "large-v3"):
                     with self.subTest(model=model):
                         fake_mlx.transcribe.reset_mock()
+                        self.mlx_core.reset_mock()
                         out = transcribe_audio(
                             path,
                             model=model,
@@ -200,6 +208,11 @@ class TestTranscribeAudio(unittest.TestCase):
                                 }
                             ],
                         )
+                        self.assertEqual(self.mlx_core.mock_calls, [
+                            call.set_cache_limit(512 * 1024**2),
+                            call.set_cache_limit(4 * 1024**3),
+                            call.clear_cache(),
+                        ])
                         fake_mlx.transcribe.assert_called_once_with(
                             path,
                             path_or_hf_repo="mlx-community/whisper-large-v3-mlx",
@@ -319,6 +332,7 @@ class TestTranscribeAudio(unittest.TestCase):
                     patch.dict(
                         sys.modules,
                         {
+                            "mlx": self.fake_mlx_package,
                             "mlx_whisper": fake_mlx,
                             "huggingface_hub": fake_huggingface_hub,
                         },
@@ -358,6 +372,7 @@ class TestTranscribeAudio(unittest.TestCase):
                     patch.dict(
                         sys.modules,
                         {
+                            "mlx": self.fake_mlx_package,
                             "mlx_whisper": fake_mlx,
                             "huggingface_hub": fake_huggingface_hub,
                         },
@@ -405,7 +420,33 @@ class TestTranscribeAudio(unittest.TestCase):
         self.assertIsNone(out)
         self.assertIn('install -e ".[mlx]"', str(mock_print.call_args_list))
 
+    def test_clipped_mlx_decode_preserves_disabled_cache_and_timing_options(self) -> None:
+        self.mlx_core.set_cache_limit.return_value = 0
+        decoder = MagicMock(return_value={"language": "ko", "segments": []})
+        self.mlx_core.attach_mock(decoder, "decode")
+        with patch("hermecho.transcription.validate_mlx_backend", return_value=None), \
+                patch("hermecho.transcription._mlx_model_path", return_value="local-model"), \
+                patch.dict(sys.modules, {
+                    "mlx": self.fake_mlx_package,
+                    "mlx_whisper": types.SimpleNamespace(transcribe=decoder),
+                }):
+            result = _transcribe_with_mlx("audio.mp3", "large", "ko", 0.2, clip_timestamps="408,432")
+
+        self.assertEqual(result, [])
+        self.assertEqual(self.mlx_core.mock_calls, [
+            call.set_cache_limit(512 * 1024**2),
+            call.set_cache_limit(0),
+            call.decode(
+                "audio.mp3", path_or_hf_repo="local-model", language="ko", temperature=0.2,
+                word_timestamps=True, verbose=True, condition_on_previous_text=False,
+                no_speech_threshold=0.85, compression_ratio_threshold=1.7, clip_timestamps="408,432",
+            ),
+            call.set_cache_limit(0),
+            call.clear_cache(),
+        ])
+
     def test_mlx_runtime_failure_does_not_fallback_to_whisper(self) -> None:
+        self.mlx_core.set_cache_limit.return_value = 64 * 1024**2
         fake_mlx = types.SimpleNamespace(transcribe=MagicMock(side_effect=RuntimeError("failed")))
         fake_whisper = types.SimpleNamespace(load_model=MagicMock())
 
@@ -417,13 +458,21 @@ class TestTranscribeAudio(unittest.TestCase):
             with patch("platform.system", return_value="Darwin"), \
                 patch("platform.machine", return_value="arm64"), \
                 patch("importlib.util.find_spec", return_value=object()), \
-                patch.dict(sys.modules, {"mlx_whisper": fake_mlx, "whisper": fake_whisper}):
+                patch.dict(sys.modules, {
+                    "mlx": self.fake_mlx_package, "mlx_whisper": fake_mlx, "whisper": fake_whisper,
+                }):
                 out = transcribe_audio(path, model="large", language="ko", backend="mlx")
         finally:
             os.unlink(path)
 
         self.assertIsNone(out)
         fake_whisper.load_model.assert_not_called()
+        self.assertEqual(self.mlx_core.mock_calls, [
+            call.set_cache_limit(512 * 1024**2),
+            call.set_cache_limit(64 * 1024**2),
+            call.set_cache_limit(64 * 1024**2),
+            call.clear_cache(),
+        ])
 
     def test_empty_whisper_segments_returns_empty_list(self) -> None:
         mock_whisper_model = MagicMock()

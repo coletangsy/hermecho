@@ -42,6 +42,7 @@ Boundary review, Fit Repair and Alignment remain available as standalone helpers
 
 ## Evaluation and operational boundaries
 
+- Each MLX Whisper decode, including a timing repair window, uses at most 512 MiB of free-buffer cache and respects a lower caller limit. On success or failure the wrapper restores the previous limit and clears the cache.
 - `asr_comparison.py` checks Whisper and MLX under the same CLI settings. Automatic MLX selection requires a supported runtime, complete evidence, a faster median transcription time and explicit human approval.
 - `openrouter_asr_evaluation.py` uses the transcription and media helpers to produce separate review artifacts under its own spending limit.
 - Invalid word timings, missing anchors, malformed responses, authentication failures, and missing credentials block the relevant path. Do not invent a local fallback for a request that explicitly requires remote evidence.

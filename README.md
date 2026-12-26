@@ -68,7 +68,12 @@ python -m pip install -e ".[mlx]"
 ```
 
 MLX model weights download on first use, then reuse the local Hugging Face
-snapshot on later runs. `auto` keeps portable Whisper unless
+snapshot on later runs. Hermecho limits MLX's free-buffer cache to 512 MiB
+during transcription and timing repair and honors lower limits, including zero.
+This reduces memory pressure on long recordings. Model weights and active
+buffers still contribute to total memory use.
+
+`auto` keeps portable Whisper unless
 local Comparison Run evidence records a faster MLX median and explicit Human
 Approval with no Candidate-only regression.
 

@@ -158,6 +158,7 @@ def _transcribe_with_mlx(
     if error:
         raise RuntimeError(error)
 
+    from mlx import core as mx  # type: ignore
     import mlx_whisper  # type: ignore
 
     mlx_model = _mlx_model_path(model)
@@ -166,13 +167,24 @@ def _transcribe_with_mlx(
     options: Dict[str, Any] = _WHISPER_OPTIONS.copy()
     if clip_timestamps is not None:
         options["clip_timestamps"] = clip_timestamps
-    result = mlx_whisper.transcribe(  # type: ignore
-        audio_path,
-        path_or_hf_repo=mlx_model,
-        language=language,
-        temperature=temperature,
-        **options,
-    )
+
+    # MLX returns the previous limit from the setter, including zero for a disabled cache.
+    cache_limit = 512 * 1024**2
+    previous_limit = mx.set_cache_limit(cache_limit)
+    try:
+        if previous_limit < cache_limit:
+            mx.set_cache_limit(previous_limit)
+        result = mlx_whisper.transcribe(  # type: ignore
+            audio_path,
+            path_or_hf_repo=mlx_model,
+            language=language,
+            temperature=temperature,
+            **options,
+        )
+    finally:
+        mx.set_cache_limit(previous_limit)
+        mx.clear_cache()
+
     detected_language, segments = _normalise_mlx_result(result)
     if not segments:
         print("Warning: MLX Whisper returned no transcription segments.")
