@@ -223,6 +223,18 @@ class TestAsrComparisonEvidence(unittest.TestCase):
             (evidence_dir / "review_composite.mp4").unlink()
             self.assertFalse(evidence_allows_mlx(evidence_dir, model="large"))
 
+    def test_evidence_rejects_invalid_metrics_before_comparing_medians(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence_dir = Path(tmp)
+            self._write_evidence(evidence_dir)
+            path = evidence_dir / "comparison.json"
+            evidence = json.loads(path.read_text(encoding="utf-8"))
+            for value in (False, -1, float("nan"), float("inf"), 10**400):
+                with self.subTest(value=value):
+                    evidence["runs"][1]["transcription_seconds"] = value
+                    path.write_text(json.dumps(evidence), encoding="utf-8")
+                    self.assertFalse(evidence_allows_mlx(evidence_dir, model="large"))
+
     def test_evidence_requires_faster_mlx_and_explicit_human_approval(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             evidence_dir = Path(tmp)
@@ -414,6 +426,9 @@ class TestComparisonRun(unittest.TestCase):
             self.assertEqual(measured_backends, ["whisper", "mlx"] * 3)
             default_fonts_dir = cli.parse_args(["clip.mp4"]).fonts_dir
             for args in child_cli_args:
+                parsed = vars(cli.parse_args(args))
+                for key, value in manifest["shared"]["effective_cli_options"].items():
+                    self.assertEqual(parsed[key], value, key)
                 self.assertEqual(args[args.index("--fonts-dir") + 1], default_fonts_dir)
                 self.assertIn("--box_background", args)
                 self.assertNotIn("--time_buffer", args)

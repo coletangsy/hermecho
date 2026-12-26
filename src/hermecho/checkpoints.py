@@ -4,11 +4,11 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import math
 import os
 import tempfile
-import unicodedata
 from typing import Any, Dict, List, Optional, Sequence, TypeGuard
+
+from .utils import has_contiguous_word_indices, is_finite_number, source_content_signature
 
 
 CHECKPOINT_VERSION = 1
@@ -41,34 +41,31 @@ def _json_object_without_duplicates(pairs: List[tuple[str, Any]]) -> Dict[str, A
     return result
 
 
-def _is_complete_transcription(record: Any) -> bool:
+def _is_stage_record(record: Any, status: str, payload: str) -> bool:
     return (
         isinstance(record, dict)
-        and set(record) == {"status", "fingerprint", "segments"}
-        and record["status"] == "complete"
+        and set(record) == {"status", "fingerprint", payload}
+        and record["status"] == status
         and isinstance(record["fingerprint"], str)
         and bool(record["fingerprint"])
+    )
+
+
+def _is_complete_transcription(record: Any) -> TypeGuard[Dict[str, Any]]:
+    return (
+        _is_stage_record(record, "complete", "segments")
         and isinstance(record["segments"], list)
         and bool(record["segments"])
         and all(_is_transcription_segment(segment) for segment in record["segments"])
     )
 
 
-def _is_finite_number(value: Any) -> TypeGuard[int | float]:
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        return False
-    try:
-        return math.isfinite(value)
-    except OverflowError:
-        return False
-
-
 def _is_transcription_segment(segment: Any) -> bool:
     return (
         isinstance(segment, dict)
         and isinstance(segment.get("text"), str)
-        and _is_finite_number(segment.get("start"))
-        and _is_finite_number(segment.get("end"))
+        and is_finite_number(segment.get("start"))
+        and is_finite_number(segment.get("end"))
         and segment["start"] <= segment["end"]
     )
 
@@ -77,27 +74,15 @@ def _has_complete_source_words(segments: List[Dict]) -> bool:
     """Require ordered word evidence covering every cached transcript segment."""
     previous_end = 0.0
     for segment in segments:
-        words = segment.get("words")
-        if not isinstance(words, list) or not words:
+        if not _matches_source_words(segment, segment.get("words")) or segment["start"] < previous_end:
             return False
-        sentence = {
-            **segment,
-            "source_words": words,
-            "source_word_indices": list(range(len(words))),
-        }
-        if not _is_source_sentence(sentence) or words[0]["start"] < previous_end:
-            return False
-        previous_end = words[-1]["end"]
+        previous_end = segment["end"]
     return True
 
 
 def _is_accepted_chunk(record: Any) -> bool:
     return (
-        isinstance(record, dict)
-        and set(record) == {"status", "fingerprint", "translations"}
-        and record["status"] == "accepted"
-        and isinstance(record["fingerprint"], str)
-        and bool(record["fingerprint"])
+        _is_stage_record(record, "accepted", "translations")
         and isinstance(record["translations"], dict)
         and bool(record["translations"])
         and all(
@@ -109,33 +94,22 @@ def _is_accepted_chunk(record: Any) -> bool:
     )
 
 
-def _source_content_signature(value: str) -> str:
-    return "".join(
-        character
-        for character in value
-        if not character.isspace()
-        and not unicodedata.category(character).startswith("P")
-    )
-
-
 def _is_source_sentence(sentence: Any) -> bool:
-    if not isinstance(sentence, dict):
+    if not _is_transcription_segment(sentence):
         return False
     words = sentence.get("source_words")
     indices = sentence.get("source_word_indices")
-    if (
-        not isinstance(sentence.get("text"), str)
-        or not sentence["text"].strip()
-        or not _is_finite_number(sentence.get("start"))
-        or not _is_finite_number(sentence.get("end"))
-        or sentence["start"] > sentence["end"]
-        or not isinstance(words, list)
-        or not words
-        or not isinstance(indices, list)
-        or len(indices) != len(words)
-        or any(type(index) is not int or index < 0 for index in indices)
-        or any(right != left + 1 for left, right in zip(indices, indices[1:]))
-    ):
+    return (
+        _matches_source_words(sentence, words)
+        and isinstance(indices, list)
+        and len(indices) == len(words)
+        and has_contiguous_word_indices(indices)
+    )
+
+
+def _matches_source_words(segment: Dict, words: Any) -> bool:
+    """Check ordered word evidence against an already validated text and time span."""
+    if not isinstance(words, list) or not words:
         return False
     previous_end = None
     for word in words:
@@ -143,36 +117,31 @@ def _is_source_sentence(sentence: Any) -> bool:
             not isinstance(word, dict)
             or not isinstance(word.get("word"), str)
             or not word["word"].strip()
-            or not _is_finite_number(word.get("start"))
-            or not _is_finite_number(word.get("end"))
+            or not is_finite_number(word.get("start"))
+            or not is_finite_number(word.get("end"))
             or word["start"] > word["end"]
         ):
             return False
         if previous_end is not None and word["start"] < previous_end:
             return False
         previous_end = word["end"]
-    if sentence["start"] != words[0]["start"] or sentence["end"] != words[-1]["end"]:
+    if segment["start"] != words[0]["start"] or segment["end"] != words[-1]["end"]:
         return False
-    source_text = "".join(word["word"] for word in words)
-    return bool(_source_content_signature(source_text)) and _source_content_signature(
-        sentence["text"]
-    ) == _source_content_signature(source_text)
+    expected = source_content_signature("".join(word["word"] for word in words))
+    return bool(expected) and source_content_signature(segment["text"]) == expected
 
 
-def _is_source_grouping(record: Any) -> bool:
+def _is_source_grouping(record: Any) -> TypeGuard[Dict[str, Any]]:
     if not (
-        isinstance(record, dict)
-        and set(record) == {"status", "fingerprint", "sentences"}
-        and record["status"] == "accepted"
-        and isinstance(record["fingerprint"], str)
-        and bool(record["fingerprint"])
+        _is_stage_record(record, "accepted", "sentences")
         and isinstance(record["sentences"], list)
         and bool(record["sentences"])
-        and all(_is_source_sentence(sentence) for sentence in record["sentences"])
     ):
         return False
     next_index = 0
     for sentence in record["sentences"]:
+        if not _is_source_sentence(sentence):
+            return False
         indices = sentence["source_word_indices"]
         if indices[0] != next_index:
             return False
@@ -218,7 +187,7 @@ def _is_checkpoint_state(value: Any) -> bool:
 
 
 class CheckpointStore:
-    """Keep one current, validated checkpoint set for one video."""
+    """Validate records on file load and before saving, and return independent copies."""
 
     def __init__(self, path: str) -> None:
         self.path = path
@@ -228,11 +197,12 @@ class CheckpointStore:
         try:
             with open(self.path, encoding="utf-8") as checkpoint:
                 state = json.load(checkpoint, object_pairs_hook=_json_object_without_duplicates)
-        except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
+        except (OSError, ValueError):
             return {"version": CHECKPOINT_VERSION}
         return state if _is_checkpoint_state(state) else {"version": CHECKPOINT_VERSION}
 
     def _write_state(self, state: Dict[str, Any]) -> None:
+        """Publish a replacement snapshot only after the atomic write succeeds."""
         directory = os.path.dirname(os.path.abspath(self.path))
         os.makedirs(directory, exist_ok=True)
         descriptor, temporary_path = tempfile.mkstemp(
@@ -255,12 +225,13 @@ class CheckpointStore:
         finally:
             if os.path.exists(temporary_path):
                 os.unlink(temporary_path)
+        self._state = state
 
     def load_transcription(
         self, fingerprint: str, *, require_words: bool = False,
     ) -> Optional[List[Dict]]:
         record = self._state.get("transcription")
-        if not _is_complete_transcription(record) or record["fingerprint"] != fingerprint:
+        if record is None or record["fingerprint"] != fingerprint:
             return None
         if require_words and not _has_complete_source_words(record["segments"]):
             return None
@@ -278,17 +249,12 @@ class CheckpointStore:
             raise ValueError("only completed transcriptions can be checkpointed")
         if require_words and not _has_complete_source_words(record["segments"]):
             raise ValueError("complete ordered Source Words are required for this transcription")
-        state = {
-            "version": CHECKPOINT_VERSION,
-            "transcription": record,
-        }
-        self._write_state(state)
-        self._state = state
+        self._write_state({"version": CHECKPOINT_VERSION, "transcription": record})
 
     def load_source_sentences(self, fingerprint: str) -> Optional[List[Dict]]:
         """Load a matching, fully validated Source Sentence grouping."""
         record = self._state.get("source_grouping")
-        if not _is_source_grouping(record) or record["fingerprint"] != fingerprint:
+        if record is None or record["fingerprint"] != fingerprint:
             return None
         return copy.deepcopy(record["sentences"])
 
@@ -301,28 +267,20 @@ class CheckpointStore:
         }
         if not _is_source_grouping(record):
             raise ValueError("only complete Source Sentence groupings can be checkpointed")
-        state = copy.deepcopy(self._state)
-        previous = state.get("source_grouping")
-        grouping_changed = (
-            not isinstance(previous, dict)
-            or previous.get("fingerprint") != fingerprint
-            or previous.get("sentences") != record["sentences"]
-        )
-        if grouping_changed:
+        state = self._state.copy()
+        if state.get("source_grouping") != record:
             state.pop("translation", None)
         state["source_grouping"] = record
         self._write_state(state)
-        self._state = state
 
     def discard_stale_translation(self, fingerprint: str) -> None:
         """Drop translation chunks that cannot belong to this stage input."""
         translation = self._state.get("translation")
-        if not isinstance(translation, dict) or translation.get("fingerprint") == fingerprint:
+        if translation is None or translation["fingerprint"] == fingerprint:
             return
-        state = copy.deepcopy(self._state)
-        state.pop("translation", None)
+        state = self._state.copy()
+        del state["translation"]
         self._write_state(state)
-        self._state = state
 
     def load_accepted_translation_chunk(
         self,
@@ -332,19 +290,16 @@ class CheckpointStore:
         expected_ids: Sequence[str],
     ) -> Optional[Dict[str, str]]:
         translation = self._state.get("translation")
-        if (
-            not isinstance(translation, dict)
-            or translation.get("fingerprint") != translation_fingerprint
-        ):
+        if translation is None or translation["fingerprint"] != translation_fingerprint:
             return None
-        chunk = translation.get("chunks", {}).get(str(chunk_index))
-        if not _is_accepted_chunk(chunk) or chunk["fingerprint"] != chunk_fingerprint:
+        chunk = translation["chunks"].get(str(chunk_index))
+        if chunk is None or chunk["fingerprint"] != chunk_fingerprint:
             return None
         expected_id_set = set(expected_ids)
         translations = chunk["translations"]
         if len(expected_id_set) != len(expected_ids) or set(translations) != expected_id_set:
             return None
-        return copy.deepcopy(translations)
+        return translations.copy()
 
     def save_accepted_translation_chunk(
         self,
@@ -362,18 +317,9 @@ class CheckpointStore:
             raise ValueError("only Translation-Gate-accepted chunks can be checkpointed")
 
         existing = self._state.get("translation")
-        chunks = (
-            copy.deepcopy(existing["chunks"])
-            if isinstance(existing, dict)
-            and existing.get("fingerprint") == translation_fingerprint
-            and isinstance(existing.get("chunks"), dict)
-            else {}
-        )
+        chunks = {}
+        if existing is not None and existing["fingerprint"] == translation_fingerprint:
+            chunks = existing["chunks"].copy()
         chunks[str(chunk_index)] = record
-        state = copy.deepcopy(self._state)
-        state["translation"] = {
-            "fingerprint": translation_fingerprint,
-            "chunks": chunks,
-        }
-        self._write_state(state)
-        self._state = state
+        translation = {"fingerprint": translation_fingerprint, "chunks": chunks}
+        self._write_state({**self._state, "translation": translation})

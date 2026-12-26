@@ -13,6 +13,13 @@ from hermecho.sentence_first import (
 
 
 class TestSourceSentences(unittest.TestCase):
+    def test_grouping_keeps_nested_word_evidence_independent_of_the_input(self) -> None:
+        word = {"word": "Hello", "start": 0, "end": 1, "tokens": [1, 2]}
+        result = build_source_sentences([{"text": "Hello!", "words": [word]}])
+        self.assertEqual(result[0]["text"], "Hello!")
+        result[0]["source_words"][0]["tokens"].append(3)
+        self.assertEqual(word["tokens"], [1, 2])
+
     def test_merges_segments_at_sentence_boundaries_and_omits_no_speech(self) -> None:
         first_words = [
             {"word": "첫 ", "start": 0.0, "end": 0.4},
@@ -467,6 +474,25 @@ class TestSentenceFirstDelivery(unittest.TestCase):
         self.assertTrue(
             any(diagnostic.severity == "Repair Limit" for diagnostic in result.diagnostics)
         )
+
+    def test_failed_fit_and_alignment_retain_the_sentence_and_report_both_failures(self) -> None:
+        sentence = {
+            "text": "甲乙" * 15,
+            "source_words": [{"word": "hi", "start": 4.0, "end": 5.0}],
+            "source_word_indices": [9],
+        }
+        fit = Mock(return_value=None)
+        align = Mock(side_effect=[ValueError("first attempt"), ValueError("second attempt")])
+        result = build_delivery_cues([sentence], fit_repair=fit, align=align)
+        self.assertEqual(fit.call_count, 2)
+        self.assertEqual(align.call_args.args[0]["_delivery_feedback"], ["first attempt"])
+        self.assertEqual(result.cues[0]["text"].replace("\n", ""), sentence["text"])
+        self.assertEqual(result.cues[0]["source_word_indices"], [9])
+        self.assertEqual(
+            [(d.code, d.cue_index, d.start, d.end) for d in result.diagnostics[:2]],
+            [("fit_repair_failed", 1, 4.0, 5.0), ("alignment_failed", 1, 4.0, 5.0)],
+        )
+        self.assertEqual(result.diagnostics[1].message, "second attempt")
 
     def test_short_alignment_piece_merges_when_the_combined_cue_is_usable(self) -> None:
         from hermecho.subtitles import DeliveryProfile

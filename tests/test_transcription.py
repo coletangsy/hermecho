@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, call, patch
 from hermecho.checkpoints import CheckpointStore
 from hermecho.transcription import (
     _normalise_mlx_result,
+    _transcribe_with_mlx,
     resolve_transcription_backend,
     transcribe_audio,
     validate_mlx_backend,
@@ -90,8 +91,51 @@ class TestTranscribeAudio(unittest.TestCase):
                         self.assertNotIn("carry_initial_prompt", kwargs)
                         self.assertIsNone(kwargs["language"])
                         self.assertEqual(kwargs["temperature"], 0.2)
+                        self.assertTrue(kwargs["word_timestamps"])
+                        self.assertFalse(kwargs["fp16"])
+                        self.assertFalse(kwargs["condition_on_previous_text"])
+                        self.assertEqual(kwargs["no_speech_threshold"], 0.85)
+                        self.assertEqual(kwargs["compression_ratio_threshold"], 1.7)
         finally:
             os.unlink(path)
+
+    def test_whisper_loads_large_v3_aliases_from_configured_directory(self) -> None:
+        whisper = types.SimpleNamespace(load_model=MagicMock())
+        whisper.load_model.return_value.transcribe.return_value = {"segments": []}
+
+        with tempfile.TemporaryDirectory() as directory:
+            model_dir = Path(directory)
+            (model_dir / "large-v3.pt").touch()
+            audio_path = model_dir / "audio.mp3"
+            audio_path.touch()
+
+            with patch.dict(sys.modules, {"whisper": whisper}), \
+                patch.dict(os.environ, {"HERMECHO_WHISPER_LARGE_V3_DIR": directory}):
+                for model in ("large", "large-v3", "base"):
+                    with self.subTest(model=model):
+                        whisper.load_model.reset_mock()
+                        result = transcribe_audio(str(audio_path), model, None, backend="whisper")
+
+                        self.assertEqual(result, [])
+                        if model == "base":
+                            whisper.load_model.assert_called_once_with(model)
+                        else:
+                            whisper.load_model.assert_called_once_with(model, download_root=directory)
+
+    def test_whisper_reports_missing_configured_large_v3_before_loading(self) -> None:
+        whisper = types.SimpleNamespace(load_model=MagicMock())
+
+        with tempfile.TemporaryDirectory() as directory:
+            audio_path = Path(directory) / "audio.mp3"
+            audio_path.touch()
+
+            with patch.dict(sys.modules, {"whisper": whisper}), \
+                patch.dict(os.environ, {"HERMECHO_WHISPER_LARGE_V3_DIR": directory}), \
+                patch("builtins.print") as output:
+                self.assertIsNone(transcribe_audio(str(audio_path), "large", None, backend="whisper"))
+
+            whisper.load_model.assert_not_called()
+            self.assertIn(str(Path(directory) / "large-v3.pt"), str(output.call_args))
 
     def test_mlx_large_models_use_large_v3_and_normalise_segments_and_words(self) -> None:
         mlx_result = {
@@ -375,6 +419,31 @@ class TestTranscribeAudio(unittest.TestCase):
 
         self.assertIsNone(out)
         self.assertIn('install -e ".[mlx]"', str(mock_print.call_args_list))
+
+    def test_clipped_mlx_decode_preserves_disabled_cache_and_timing_options(self) -> None:
+        self.mlx_core.set_cache_limit.return_value = 0
+        decoder = MagicMock(return_value={"language": "ko", "segments": []})
+        self.mlx_core.attach_mock(decoder, "decode")
+        with patch("hermecho.transcription.validate_mlx_backend", return_value=None), \
+                patch("hermecho.transcription._mlx_model_path", return_value="local-model"), \
+                patch.dict(sys.modules, {
+                    "mlx": self.fake_mlx_package,
+                    "mlx_whisper": types.SimpleNamespace(transcribe=decoder),
+                }):
+            result = _transcribe_with_mlx("audio.mp3", "large", "ko", 0.2, clip_timestamps="408,432")
+
+        self.assertEqual(result, [])
+        self.assertEqual(self.mlx_core.mock_calls, [
+            call.set_cache_limit(512 * 1024**2),
+            call.set_cache_limit(0),
+            call.decode(
+                "audio.mp3", path_or_hf_repo="local-model", language="ko", temperature=0.2,
+                word_timestamps=True, verbose=True, condition_on_previous_text=False,
+                no_speech_threshold=0.85, compression_ratio_threshold=1.7, clip_timestamps="408,432",
+            ),
+            call.set_cache_limit(0),
+            call.clear_cache(),
+        ])
 
     def test_mlx_runtime_failure_does_not_fallback_to_whisper(self) -> None:
         self.mlx_core.set_cache_limit.return_value = 64 * 1024**2

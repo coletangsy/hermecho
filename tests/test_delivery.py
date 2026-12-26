@@ -105,6 +105,23 @@ class TestDeliveryProfiles(unittest.TestCase):
             ).blocked
         )
 
+    def test_transcript_split_respects_word_boundaries_and_proportional_fallback(self) -> None:
+        words = [
+            {"word": " one", "start": 0.0, "end": 0.5},
+            {"word": " two", "start": 0.6, "end": 1.0},
+            {"word": " three", "start": 1.1, "end": 2.0},
+        ]
+        source = {"text": "one two three", "start": 0.0, "end": 2.0, "words": words}
+        self.assertEqual(split_long_segments([source], max_chars=7), [
+            {"text": "one two", "start": 0.0, "end": 1.0, "words": words[:2]},
+            {"text": "three", "start": 1.1, "end": 2.0, "words": words[2:]},
+        ])
+        no_words = {"text": "a b c d", "start": 1.0, "end": 8.0}
+        self.assertEqual(split_long_segments([no_words], max_chars=4), [
+            {"text": "a b c", "start": 1.0, "end": 6.0},
+            {"text": "d", "start": 6.0, "end": 8.0},
+        ])
+
     def test_portrait_and_landscape_use_independent_line_limits(self) -> None:
         portrait = delivery_profile_for_orientation(is_portrait=True)
         landscape = delivery_profile_for_orientation(is_portrait=False)

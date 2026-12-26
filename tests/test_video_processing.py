@@ -97,8 +97,13 @@ class TestSubtitleBurnProgress(unittest.TestCase):
     ) -> None:
         process = types.SimpleNamespace(
             stdout=[
+                "out_time_us=N/A\n",
+                "out_time_us=-1000000\n",
                 "out_time_us=1000000\n",
+                "out_time_us=1800000\n",
+                "out_time_us=0\n",
                 "out_time_us=5000000\n",
+                "out_time_us=11000000\n",
                 "progress=end\n",
             ],
             stderr=[],
@@ -127,6 +132,10 @@ class TestSubtitleBurnProgress(unittest.TestCase):
             for line in progress_lines
         ]
 
+        self.assertEqual(
+            [(event["current"], event["pct"]) for event in events if "current" in event],
+            [(1, 10), (5, 50), (11, 100)],
+        )
         self.assertIn(
             {
                 "stage": "burn_in",
@@ -147,3 +156,20 @@ class TestSubtitleBurnProgress(unittest.TestCase):
             },
             events,
         )
+
+    def test_burn_progress_omits_percentage_without_a_duration(self) -> None:
+        process = types.SimpleNamespace(
+            stdout=["out_time_us=2300000\n"], stderr=[], returncode=0, wait=lambda: None
+        )
+        with patch("hermecho.video_processing._ffmpeg_supports_subtitles_filter", return_value=True), \
+             patch("hermecho.video_processing._video_duration_seconds", return_value=None), \
+             patch("hermecho.video_processing.subprocess.Popen", return_value=process), \
+             patch("builtins.print") as output:
+            burn_subtitles_into_video("video.mp4", "subtitles.srt", "out.mp4")
+        event = next(
+            json.loads(call.args[0].removeprefix("HERMECHO_PROGRESS "))
+            for call in output.call_args_list if call.args and "Burning subtitles 2s" in call.args[0]
+        )
+        self.assertEqual(event["current"], 2)
+        self.assertNotIn("total", event)
+        self.assertNotIn("pct", event)

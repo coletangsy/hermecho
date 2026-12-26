@@ -49,6 +49,17 @@ conda run -n hermecho python -m pip install -e ".[dev]"
 conda run -n hermecho python --version
 ```
 
+To use an existing PyTorch Whisper checkpoint on another drive, set
+`HERMECHO_WHISPER_LARGE_V3_DIR` in the environment or in the CLI's `.env`:
+
+```dotenv
+HERMECHO_WHISPER_LARGE_V3_DIR="/path/to/whisper"
+```
+
+Place `large-v3.pt` inside that directory. The local Whisper backend uses it
+for `--model large` and `--model large-v3`, and reports the expected path
+if the checkpoint is unavailable. Other model sizes use Whisper's default cache.
+
 On Apple Silicon, install the optional MLX Whisper runtime to try the large-v3
 candidate backend:
 
@@ -57,9 +68,12 @@ python -m pip install -e ".[mlx]"
 ```
 
 MLX model weights download on first use, then reuse the local Hugging Face
-snapshot on later runs. Hermecho limits MLX's unused buffer cache to 512 MiB
-during transcription and timing repair, while honoring any lower limit. This
-reduces unified-memory pressure during long recordings. `auto` keeps portable Whisper unless
+snapshot on later runs. Hermecho limits MLX's free-buffer cache to 512 MiB
+during transcription and timing repair and honors lower limits, including zero.
+This reduces memory pressure on long recordings. Model weights and active
+buffers still contribute to total memory use.
+
+`auto` keeps portable Whisper unless
 local Comparison Run evidence records a faster MLX median and explicit Human
 Approval with no Candidate-only regression.
 
@@ -162,8 +176,11 @@ hermecho clip.mp4 --input_dir ./videos --output_dir ./exports
 For agent-operated jobs, use [run-hermecho-job](.agents/skills/run-hermecho-job/SKILL.md).
 Monitoring an existing session does not launch another process. Transcribe-only
 runs using a local backend do not need translation credentials or Locked Terms; translated and MLX
-comparison runs validate both before starting. Verify the expected artifacts
-and gate reports even when the CLI exits with status zero.
+comparison runs validate both before starting.
+
+All three entrypoints exit with status zero on success and nonzero on failure.
+A blocked video stage emits a `HERMECHO_PROGRESS` error without a completion event
+and exits with status 1. Verify the expected artifacts and gate reports even on success.
 
 The full pipeline is:
 
@@ -295,7 +312,20 @@ Run `hermecho --help` for the full list.
 | `--stage-cooldown` | Delay between stages, default `60`; use `0` to disable. |
 | `--force` | Recompute all stages instead of reusing completed checkpoints. |
 
-Outputs are written under `output/<video_basename>/` with a `YYYYMMDD_HHMMSS` timestamp. Each video also keeps one versioned, atomic `.hermecho-checkpoint.json`: matching completed transcription, accepted Source Sentence grouping, and Translation-Gate-approved chunks resume automatically; changing the grouping fingerprint invalidates downstream translation chunks; `--force` bypasses it. MLX transcription skips segments with non-finite or reversed segment or word timestamps before checkpointing and reports the exclusions as a warning. Translated runs also write a matching `*_subtitle_bundle.json` and `*_delivery_gate.txt` report. Bundles separate complete saved cues from render omissions and record source fingerprints and policy versions. The `source_timing_diagnostics` field preserves suspicious Source Word timing as warnings without rewriting words or timestamps; the delivery report includes those warnings.
+## Outputs and resume
+
+Video jobs extract audio into a private temporary directory for each run. Cleanup removes only that directory and preserves any MP3 beside the input video.
+
+Hermecho writes timestamped files under `output/<video_basename>/`. Each generation has a `YYYYMMDD_HHMMSS` timestamp and a unique suffix.
+
+- `--transcribe-only` writes `*_transcript.srt` and stops.
+- Translation from video writes `*_subtitles.srt`, `*_subtitle_bundle.json` and `*_delivery_gate.txt`. Add `--save-source-transcript` for `*_transcript_source.srt`.
+- Translation with `--source-srt` writes both source and translated SRT files. Its diagnostics are in `*_subtitle_bundle.json` without a separate text report.
+- Both translation paths also write `*_render.srt` and `*_translated.mp4` unless you use `--srt-only`.
+
+The bundle records the source fingerprint, policy versions, all saved cues and render omissions. Suspicious Source Word timing appears in `source_timing_diagnostics` and in the video translation report. These warnings leave the original timings intact.
+
+Hermecho atomically updates `.hermecho-checkpoint.json` for each video. Matching transcriptions, accepted Source Sentence groupings and approved translation chunks resume automatically. A new grouping fingerprint invalidates downstream translations. Use `--force` to bypass reuse. MLX warns and skips segments with non-finite or reversed segment or word timestamps before checkpointing.
 
 ## Hermecho Cloud rollout
 
@@ -303,27 +333,16 @@ Before deploying Hermecho Cloud changes that accept portrait jobs, install the c
 
 ## Development
 
-Project metadata lives in `pyproject.toml`. Runtime code is packaged under `src/hermecho/`; `src/main.py` is only a compatibility wrapper.
+Project metadata lives in `pyproject.toml`. See [Code structure](ARCHITECTURE.md#code-structure) for the entry points and module responsibilities under `src/hermecho/`.
 
-```text
-src/
-├── main.py
-└── hermecho/
-    ├── cli.py
-    ├── pipeline.py
-    ├── sentence_first.py
-    ├── transcription.py
-    ├── translation.py
-    ├── prompts.py
-    ├── subtitles.py
-    ├── video_processing.py
-    └── utils.py
-```
-
-Run tests:
+Run the Python suite from the repository root.
 
 ```bash
 conda run -n hermecho python -m pytest tests/ -q
 ```
 
 Local design notes and implementation plans belong under `docs/`. That directory is intentionally ignored and not tracked in Git; keep any review-ready operational guidance in this `README.md` or `AGENTS.md` instead.
+
+## Repository language
+
+Write contributor documentation, code comments, issues, commit messages, pull requests and reviews in English. Preserve the source language of transcripts and the requested language of subtitles. Check new and edited content against the [language rules](AGENTS.md#repository-language) before opening a pull request.

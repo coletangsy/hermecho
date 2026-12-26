@@ -46,7 +46,7 @@ class TestOpenRouterPipeline(unittest.TestCase):
             config = PipelineConfig("clip.mp4", output_dir=root, transcribe_only=True,
                                     transcription_backend="openrouter", stage_cooldown=0)
 
-            def extract(_path):
+            def extract(_path, _destination: str):
                 audio.write_bytes(b"same audio")
                 return str(audio)
 
@@ -96,7 +96,7 @@ class TestOpenRouterPipeline(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             audio = Path(root) / "audio.mp3"
 
-            def extract(_path):
+            def extract(_path, _destination: str):
                 audio.write_bytes(b"same audio")
                 return str(audio)
 
