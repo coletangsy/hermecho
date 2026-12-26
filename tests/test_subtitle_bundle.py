@@ -108,6 +108,28 @@ def test_imported_srt_resumes_across_style_changes_and_honors_force(tmp_path):
     assert {path.read_text() for path in subtitles} == {"1\n00:00:00,500 --> 00:00:01,200\n你好\n\n"}
 
 
+def test_imported_srt_does_not_share_translations_across_providers(tmp_path):
+    (tmp_path / "clip.mp4").write_bytes(b"video")
+    source = tmp_path / "captions.srt"
+    source.write_text("1\n00:00:00,500 --> 00:00:01,200\nHello\n")
+    config = PipelineConfig(
+        "clip.mp4", input_dir=str(tmp_path), output_dir=str(tmp_path / "out"),
+        source_srt=str(source), reference_file="", srt_only=True,
+        translation_model="openai/gpt-4.1-mini",
+    )
+    with patch("hermecho.pipeline._video_duration_seconds", return_value=2), \
+         patch("hermecho.pipeline.is_portrait_video", return_value=False), \
+         patch("hermecho.translation._request_json_translation",
+               return_value=({"translations": {"0": "你好"}}, None)) as request:
+        process_video(config)
+        config.translation_model = "openai:gpt-4.1-mini"
+        process_video(config)
+        process_video(config)
+    assert [call.args[1] for call in request.call_args_list] == [
+        "openai/gpt-4.1-mini", "openai:gpt-4.1-mini",
+    ]
+
+
 def test_pipeline_preserves_all_source_pairs_without_nontranslation_requests(tmp_path):
     video = tmp_path / "clip.mp4"
     video.write_bytes(b"source")

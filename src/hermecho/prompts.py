@@ -1,4 +1,4 @@
-"""Prompt construction helpers for OpenRouter translation."""
+"""Prompt construction helpers for translation."""
 from __future__ import annotations
 
 import json

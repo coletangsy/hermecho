@@ -15,7 +15,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     """Parse Hermecho command-line arguments."""
     parser = argparse.ArgumentParser(
         description=(
-            "Transcribe a video with local Whisper or explicit OpenRouter ASR, translate through OpenRouter, "
+            "Transcribe a video with local Whisper or explicit OpenRouter ASR, translate through OpenRouter or OpenAI, "
             "then burn subtitles. Omit --transcribe-only for the full "
             "translate + burn pipeline."
         ),
@@ -61,7 +61,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--translation_model",
-        help="OpenRouter model slug for translation.",
+        help="OpenRouter model slug (default) or openai:<model> for direct OpenAI with OPENAI_API_KEY.",
     )
     parser.add_argument("--input_dir", help="The directory where the input video is located.")
     parser.add_argument("--output_dir", help="The directory where the output files will be saved.")

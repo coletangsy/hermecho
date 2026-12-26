@@ -1,6 +1,6 @@
 # Hermecho
 
-Hermecho translates videos with Korean audio into Traditional Chinese (Taiwan) subtitles. It uses local Whisper or explicitly selected OpenRouter ASR for transcription, OpenRouter for translation, writes timestamped SRT files, and can hard-burn subtitles into a translated MP4.
+Hermecho translates videos with Korean audio into Traditional Chinese (Taiwan) subtitles. It supports local transcription or explicitly selected OpenRouter ASR, translates through OpenRouter or OpenAI, writes timestamped SRT files, and can hard-burn subtitles into a translated MP4.
 
 ## Maintainer Documentation
 
@@ -12,7 +12,7 @@ Hermecho translates videos with Korean audio into Traditional Chinese (Taiwan) s
 
 - Local Whisper transcription in the normal pipeline with no transcription API usage.
 - Optional OpenRouter word-timestamp transcription with resumable audio chunks.
-- OpenRouter translation with reference-file context for names and terms.
+- OpenRouter or direct OpenAI translation with reference-file context for names and terms.
 - Translation Gate rejects incomplete model responses and enforces JSON Locked Terms.
 - Deterministic Source Sentence grouping with complete same-time translations.
 - SRT-only, transcribe-only, and full burn-in modes.
@@ -123,15 +123,34 @@ Hermecho transcription backend or MLX approval evidence.
 python -m pip install -r requirements.txt
 ```
 
-Create `.env` in the repo root:
+Set the key for your chosen provider in the repository root's ignored `.env` file.
+Keep both keys only if you use both providers.
 
 ```text
 OPENROUTER_API_KEY="your_openrouter_key"
+OPENAI_API_KEY="your_openai_key"
 ```
 
-Translation uses OpenRouter's OpenAI-compatible API. The default model is
+Translation defaults to OpenRouter's OpenAI-compatible API. The default model is
 `deepseek/deepseek-v4.1-flash`, and requests prefer Alibaba first, then
 AtlasCloud FP8, with provider fallback enabled.
+
+For direct OpenAI translation, choose a Chat Completions model that supports
+JSON mode. Use the same selector in Anamnesis Studio's translation model field.
+
+```bash
+hermecho clip.mp4 --translation_model openai:gpt-4.1-mini --srt-only
+```
+
+| Translation model | Service | Required key |
+| --- | --- | --- |
+| `openai:gpt-4.1-mini` | OpenAI directly | `OPENAI_API_KEY` |
+| `openai/gpt-4.1-mini` or any other OpenRouter slug | OpenRouter | `OPENROUTER_API_KEY` |
+
+The selected service receives subtitle text, context, reference material and
+locked terms. Direct OpenAI requests never fall back to OpenRouter. Changing
+the selector invalidates translation reuse. Audio transcription is independent.
+Selecting OpenRouter ASR still requires its own key.
 
 Check `ffmpeg` subtitle support:
 
@@ -185,7 +204,7 @@ and exits with status 1. Verify the expected artifacts and gate reports even on 
 The full pipeline is:
 
 ```text
-extract audio -> selected transcription backend -> Source Sentences -> OpenRouter Translation Gate -> Delivery Gate -> SRT -> optional MP4 burn-in
+extract audio -> selected transcription backend -> Source Sentences -> translation -> Translation Gate -> Delivery Gate -> SRT -> optional MP4 burn-in
 ```
 
 Sentence-first delivery is the supported translated-subtitle path after the approved Phase 3 review:
@@ -298,7 +317,7 @@ Run `hermecho --help` for the full list.
 | `--transcription-model` | OpenRouter ASR model slug, default `microsoft/mai-transcribe-2`; only used with the `openrouter` backend. |
 | `--language` | Source audio language, auto-detected by default. |
 | `--target_language` | Translation target, default `Traditional Chinese (Taiwan)`. |
-| `--translation_model` | OpenRouter model slug, default `deepseek/deepseek-v4.1-flash`. |
+| `--translation_model` | OpenRouter model slug (default `deepseek/deepseek-v4.1-flash`) or `openai:<model>` for direct OpenAI. |
 | `--reference_file` | Translation reference material, default `references/tripleS.md`. |
 | `--locked-terms-file` | Required JSON source-to-target mapping for translated runs; defaults to `references/locked_terms.json`. Missing or invalid mappings block translation and final SRT/MP4 delivery. |
 | `--temperature` | Transcription sampling temperature, default `0.0`. |

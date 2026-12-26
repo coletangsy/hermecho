@@ -17,7 +17,7 @@ from hermecho.translation import (
 from hermecho.utils import load_locked_terms
 
 
-class TestOpenRouterTranslation(unittest.TestCase):
+class TestTranslation(unittest.TestCase):
     def test_locked_terms_mapping_is_machine_readable(self) -> None:
         locked_terms = load_locked_terms("references/locked_terms.json")
 
@@ -163,6 +163,43 @@ class TestOpenRouterTranslation(unittest.TestCase):
                 "require_parameters": True,
             },
         )
+
+    def test_openai_prefix_selects_endpoint_and_credentials_without_router_options(self) -> None:
+        env = {
+            "OPENAI_API_KEY": "direct-test",
+            "OPENROUTER_API_KEY": "router-test",
+            "OPENAI_BASE_URL": "https://unused.invalid",
+        }
+        for selector, key, endpoint, model in (
+            ("openai:gpt-4.1-mini", "direct-test", "https://api.openai.com/v1", "gpt-4.1-mini"),
+            ("openai/gpt-4.1-mini", "router-test", "https://openrouter.ai/api/v1", "openai/gpt-4.1-mini"),
+        ):
+            with self.subTest(selector=selector), patch.dict(os.environ, env, clear=True):
+                sdk = MagicMock()
+                create = sdk.OpenAI.return_value.chat.completions.create
+                response = create.return_value
+                response.usage = None
+                response.choices = [MagicMock()]
+                response.choices[0].message.content = '{"translations":{"0":"你好"}}'
+                with patch.dict(sys.modules, {"openai": sdk}):
+                    result, _ = _translate_chunk([{"text": "안녕"}], "zh-TW", selector, None, {})
+                self.assertEqual(result, {"translations": {"0": "你好"}})
+                sdk.OpenAI.assert_called_once_with(api_key=key, base_url=endpoint)
+                kwargs = create.call_args.kwargs
+                self.assertEqual(kwargs["model"], model)
+                self.assertEqual(kwargs["response_format"], {"type": "json_object"})
+                self.assertEqual("extra_body" in kwargs, key == "router-test")
+                self.assertEqual("temperature" in kwargs, key == "router-test")
+
+    def test_direct_translation_rejects_missing_key_or_model_without_fallback(self) -> None:
+        for model, error in (("openai:gpt-4.1-mini", "OPENAI_API_KEY"), ("openai: ", "model ID")):
+            with self.subTest(model=model), patch.dict(
+                os.environ, {"OPENROUTER_API_KEY": "router-test", "OPENAI_API_KEY": " "}, clear=True
+            ), patch.dict(sys.modules, {"openai": MagicMock()}):
+                result, usage = _translate_chunk([{"text": "안녕"}], "zh-TW", model, None, {})
+                self.assertIsNone(result)
+                self.assertIn(error, usage["_configuration_error"])
+                sys.modules["openai"].OpenAI.assert_not_called()
 
     def test_translate_segments_emits_structured_chunk_progress(self) -> None:
         segments = [
@@ -506,7 +543,7 @@ class TestOpenRouterTranslation(unittest.TestCase):
 
     def test_missing_openrouter_key_fails_without_translation_retries(self) -> None:
         with patch.dict(os.environ, {}, clear=True), patch(
-            "hermecho.translation._make_openrouter_client",
+            "hermecho.translation._make_translation_client",
             side_effect=ValueError("OPENROUTER_API_KEY is not set."),
         ) as make_client, patch("hermecho.translation.time.sleep") as sleep:
             translated = translate_segments(
@@ -517,7 +554,7 @@ class TestOpenRouterTranslation(unittest.TestCase):
             )
 
         self.assertIsNone(translated)
-        make_client.assert_called_once_with()
+        make_client.assert_called_once_with("OpenRouter")
         sleep.assert_not_called()
 
     def test_fit_repair_is_revalidated_by_the_translation_gate(self) -> None:

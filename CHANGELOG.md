@@ -15,6 +15,7 @@
 
 ### Added
 
+- Support direct OpenAI subtitle translation with `--translation_model openai:<model>` and `OPENAI_API_KEY`. Existing model slugs continue to use OpenRouter.
 - Allow the local Whisper backend to load `large-v3.pt` from a configured directory, including an external drive.
 - Added merged same-repository branch cleanup with pre-delete branch checks, an explicit SHA lease, and 22 regression tests.
 
