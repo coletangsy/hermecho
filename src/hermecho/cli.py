@@ -15,7 +15,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     """Parse Hermecho command-line arguments."""
     parser = argparse.ArgumentParser(
         description=(
-            "Transcribe a video with local Whisper or explicit OpenRouter ASR, translate through OpenRouter, "
+            "Transcribe a video with local Whisper, OpenRouter ASR or GPT-Transcribe, translate through OpenRouter or OpenAI, "
             "then burn subtitles. Omit --transcribe-only for the full "
             "translate + burn pipeline."
         ),
@@ -44,16 +44,22 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--model", help="The Whisper model for transcription.")
     parser.add_argument(
         "--transcription-backend",
-        choices=("auto", "whisper", "mlx", "openrouter"),
-        help="Transcription runtime; auto stays local. MLX requires Apple Silicon and .[mlx]. Explicit openrouter uploads audio using OPENROUTER_API_KEY.",
+        choices=("auto", "whisper", "mlx", "openrouter", "gpt-transcribe"),
+        help="Transcription runtime; auto stays local. MLX requires Apple Silicon and .[mlx]. Explicit openrouter uploads audio using OPENROUTER_API_KEY. "
+             "gpt-transcribe uploads audio to OpenAI with OPENAI_API_KEY and estimates timing locally with MLX.",
     )
     parser.add_argument(
         "--transcription-model",
         help="OpenRouter transcription model slug; used only with --transcription-backend openrouter.",
     )
     parser.add_argument(
+        "--transcription-keyword", action="append", dest="transcription_keywords",
+        help="Optional term sent to GPT-Transcribe. Repeat for additional terms.",
+    )
+    parser.add_argument("--transcription-prompt", help="Optional context sent to GPT-Transcribe.")
+    parser.add_argument(
         "--language",
-        help="The language of the audio for transcription (default: auto-detect).",
+        help="The language of the audio for transcription (default: auto-detect, Korean only for gpt-transcribe).",
     )
     parser.add_argument(
         "--target_language",
@@ -61,7 +67,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--translation_model",
-        help="OpenRouter model slug for translation.",
+        help="OpenRouter model slug (default) or openai:<model> for direct OpenAI with OPENAI_API_KEY.",
     )
     parser.add_argument("--input_dir", help="The directory where the input video is located.")
     parser.add_argument("--output_dir", help="The directory where the output files will be saved.")

@@ -85,6 +85,42 @@ def test_source_srt_pipeline_preserves_marker_timing_without_model_request(tmp_p
     assert [cue["_translation_id"] for cue in translate_chunk.call_args.args[0]] == ["0", "2"]
 
 
+def test_imported_srt_refreshes_context_without_rewriting_source(tmp_path):
+    (tmp_path / "clip.mp4").write_bytes(b"video")
+    source = tmp_path / "captions.srt"
+    original = "1\n00:00:00,500 --> 00:00:01,200\n봄이 왔다.\n".encode()
+    source.write_bytes(original)
+    reference = tmp_path / "cast.md"
+    reference.write_text("The scene is about seasons.")
+    config = PipelineConfig(
+        "clip.mp4", input_dir=str(tmp_path), output_dir=str(tmp_path / "out"),
+        source_srt=str(source), reference_file=str(reference), srt_only=True,
+    )
+    with patch("hermecho.pipeline._video_duration_seconds", return_value=2), \
+         patch("hermecho.pipeline.is_portrait_video", return_value=False), \
+         patch("hermecho.translation._request_json_translation", side_effect=[
+             ({"translations": {"0": "春天到了。"}}, None),
+             ({"translations": {"0": "Bom 來了。"}}, None),
+         ]) as request:
+        process_video(config)
+        process_video(config)
+        request.assert_called_once()
+        reference.write_text("The speaker is introducing a guest named 봄 (Bom).")
+        process_video(config)
+
+    assert request.call_count == 2
+    prompt = request.call_args.args[0]
+    assert reference.read_text() in prompt
+    assert "about seasons" not in prompt
+    assert "Yoon SeoYeon" not in prompt
+    assert "short names" in prompt
+    assert "ordinary words" in prompt
+    assert source.read_bytes() == original
+    assert {p.read_text() for p in (tmp_path / "out").rglob("*_subtitles.srt")} == {
+        f"1\n00:00:00,500 --> 00:00:01,200\n{text}\n\n" for text in ("春天到了。", "Bom 來了。")
+    }
+
+
 def test_imported_srt_resumes_across_style_changes_and_honors_force(tmp_path):
     (tmp_path / "clip.mp4").write_bytes(b"video")
     source = tmp_path / "captions.srt"
@@ -106,6 +142,28 @@ def test_imported_srt_resumes_across_style_changes_and_honors_force(tmp_path):
     subtitles = list((tmp_path / "out").rglob("*_subtitles.srt"))
     assert len(subtitles) == 3
     assert {path.read_text() for path in subtitles} == {"1\n00:00:00,500 --> 00:00:01,200\n你好\n\n"}
+
+
+def test_imported_srt_does_not_share_translations_across_providers(tmp_path):
+    (tmp_path / "clip.mp4").write_bytes(b"video")
+    source = tmp_path / "captions.srt"
+    source.write_text("1\n00:00:00,500 --> 00:00:01,200\nHello\n")
+    config = PipelineConfig(
+        "clip.mp4", input_dir=str(tmp_path), output_dir=str(tmp_path / "out"),
+        source_srt=str(source), reference_file="", srt_only=True,
+        translation_model="openai/gpt-4.1-mini",
+    )
+    with patch("hermecho.pipeline._video_duration_seconds", return_value=2), \
+         patch("hermecho.pipeline.is_portrait_video", return_value=False), \
+         patch("hermecho.translation._request_json_translation",
+               return_value=({"translations": {"0": "你好"}}, None)) as request:
+        process_video(config)
+        config.translation_model = "openai:gpt-4.1-mini"
+        process_video(config)
+        process_video(config)
+    assert [call.args[1] for call in request.call_args_list] == [
+        "openai/gpt-4.1-mini", "openai:gpt-4.1-mini",
+    ]
 
 
 def test_pipeline_preserves_all_source_pairs_without_nontranslation_requests(tmp_path):

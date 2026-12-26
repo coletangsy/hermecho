@@ -17,11 +17,29 @@ from hermecho.translation import (
 from hermecho.utils import load_locked_terms
 
 
-class TestOpenRouterTranslation(unittest.TestCase):
+class TestTranslation(unittest.TestCase):
     def test_locked_terms_mapping_is_machine_readable(self) -> None:
         locked_terms = load_locked_terms("references/locked_terms.json")
 
         self.assertEqual(locked_terms["트리플에스"], "tripleS")
+
+    def test_contextual_names_do_not_force_partial_matches_through_the_gate(self) -> None:
+        source = ["린이랑", "설린이", "혜린이", "눌린", "걸린", "유연해"]
+        expected = ["和 Lynn", "Sullin", "HyeRin", "被壓住的", "掛著的", "很靈活"]
+        response = {"translations": {str(i): text for i, text in enumerate(expected)}}
+        with patch(
+            "hermecho.translation._request_json_translation", return_value=(response, None)
+        ) as request, patch("hermecho.translation.time.sleep"):
+            result = translate_segments(
+                [{"start": i, "end": i + 1, "text": text} for i, text in enumerate(source)],
+                target_language="Traditional Chinese (Taiwan)",
+                translation_model="test-model",
+                reference_material="린 may refer to Lynn when addressing a person.",
+                locked_terms=load_locked_terms("references/locked_terms.json"),
+            )
+
+        request.assert_called_once()
+        self.assertEqual([segment["text"] for segment in result], expected)
 
     def test_locked_terms_normalize_whitespace_before_enforcement(self) -> None:
         with tempfile.NamedTemporaryFile(
@@ -163,6 +181,43 @@ class TestOpenRouterTranslation(unittest.TestCase):
                 "require_parameters": True,
             },
         )
+
+    def test_openai_prefix_selects_endpoint_and_credentials_without_router_options(self) -> None:
+        env = {
+            "OPENAI_API_KEY": "direct-test",
+            "OPENROUTER_API_KEY": "router-test",
+            "OPENAI_BASE_URL": "https://unused.invalid",
+        }
+        for selector, key, endpoint, model in (
+            ("openai:gpt-4.1-mini", "direct-test", "https://api.openai.com/v1", "gpt-4.1-mini"),
+            ("openai/gpt-4.1-mini", "router-test", "https://openrouter.ai/api/v1", "openai/gpt-4.1-mini"),
+        ):
+            with self.subTest(selector=selector), patch.dict(os.environ, env, clear=True):
+                sdk = MagicMock()
+                create = sdk.OpenAI.return_value.chat.completions.create
+                response = create.return_value
+                response.usage = None
+                response.choices = [MagicMock()]
+                response.choices[0].message.content = '{"translations":{"0":"你好"}}'
+                with patch.dict(sys.modules, {"openai": sdk}):
+                    result, _ = _translate_chunk([{"text": "안녕"}], "zh-TW", selector, None, {})
+                self.assertEqual(result, {"translations": {"0": "你好"}})
+                sdk.OpenAI.assert_called_once_with(api_key=key, base_url=endpoint)
+                kwargs = create.call_args.kwargs
+                self.assertEqual(kwargs["model"], model)
+                self.assertEqual(kwargs["response_format"], {"type": "json_object"})
+                self.assertEqual("extra_body" in kwargs, key == "router-test")
+                self.assertEqual("temperature" in kwargs, key == "router-test")
+
+    def test_direct_translation_rejects_missing_key_or_model_without_fallback(self) -> None:
+        for model, error in (("openai:gpt-4.1-mini", "OPENAI_API_KEY"), ("openai: ", "model ID")):
+            with self.subTest(model=model), patch.dict(
+                os.environ, {"OPENROUTER_API_KEY": "router-test", "OPENAI_API_KEY": " "}, clear=True
+            ), patch.dict(sys.modules, {"openai": MagicMock()}):
+                result, usage = _translate_chunk([{"text": "안녕"}], "zh-TW", model, None, {})
+                self.assertIsNone(result)
+                self.assertIn(error, usage["_configuration_error"])
+                sys.modules["openai"].OpenAI.assert_not_called()
 
     def test_translate_segments_emits_structured_chunk_progress(self) -> None:
         segments = [
@@ -506,7 +561,7 @@ class TestOpenRouterTranslation(unittest.TestCase):
 
     def test_missing_openrouter_key_fails_without_translation_retries(self) -> None:
         with patch.dict(os.environ, {}, clear=True), patch(
-            "hermecho.translation._make_openrouter_client",
+            "hermecho.translation._make_translation_client",
             side_effect=ValueError("OPENROUTER_API_KEY is not set."),
         ) as make_client, patch("hermecho.translation.time.sleep") as sleep:
             translated = translate_segments(
@@ -517,14 +572,14 @@ class TestOpenRouterTranslation(unittest.TestCase):
             )
 
         self.assertIsNone(translated)
-        make_client.assert_called_once_with()
+        make_client.assert_called_once_with("OpenRouter")
         sleep.assert_not_called()
 
     def test_fit_repair_is_revalidated_by_the_translation_gate(self) -> None:
         with patch(
             "hermecho.translation._request_json_translation",
             return_value=({"translations": {"0": "短句。"}}, None),
-        ):
+        ) as request:
             repaired = fit_repair_translation_sentence(
                 {"source_text": "안녕하세요.", "text": "這是一段過長的翻譯。"},
                 target_language="Traditional Chinese (Taiwan)",
@@ -535,6 +590,7 @@ class TestOpenRouterTranslation(unittest.TestCase):
             )
 
         self.assertEqual(repaired, "短句。")
+        self.assertIn("Keep the accepted names and titles", request.call_args.args[0])
 
     def test_source_boundary_review_uses_one_batch_request(self) -> None:
         response = {"decisions": [{"boundary_index": 0, "merge": True}]}

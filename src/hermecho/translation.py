@@ -1,6 +1,4 @@
-"""
-This module contains functions for translating text using OpenRouter.
-"""
+"""Translate text using OpenRouter or a directly selected OpenAI model."""
 import hashlib
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -52,6 +50,8 @@ _CONFIGURATION_ERROR = "_configuration_error"
 _TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens")
 
 
+OPENAI_PREFIX = "openai:"
+OPENAI_BASE_URL = "https://api.openai.com/v1"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 OPENROUTER_PROVIDER_ROUTING = {
     "order": ["alibaba", "atlas-cloud/fp8"],
@@ -84,11 +84,17 @@ def _translation_retry_delay(attempt: int) -> float:
     return max(0.0, delay * (1.0 + random.uniform(-0.25, 0.25)))
 
 
-def _make_openrouter_client() -> Any:
-    """Create an OpenRouter client using the OPENROUTER_API_KEY environment variable."""
-    api_key = os.getenv("OPENROUTER_API_KEY")
+def translation_provider(model: str) -> str:
+    """Keep slash-separated model slugs on OpenRouter, including OpenAI models."""
+    return "OpenAI" if model.strip().startswith(OPENAI_PREFIX) else "OpenRouter"
+
+
+def _make_translation_client(provider: str) -> Any:
+    direct = provider == "OpenAI"
+    key_name = "OPENAI_API_KEY" if direct else "OPENROUTER_API_KEY"
+    api_key = os.getenv(key_name, "").strip()
     if not api_key:
-        raise ValueError("OPENROUTER_API_KEY is not set.")
+        raise ValueError(f"{key_name} is not set.")
     try:
         from openai import OpenAI
     except ImportError as exc:
@@ -96,7 +102,7 @@ def _make_openrouter_client() -> Any:
             "`openai` is required for translation. Install project dependencies "
             "with `python -m pip install -e .`."
         ) from exc
-    return OpenAI(api_key=api_key, base_url=OPENROUTER_BASE_URL)
+    return OpenAI(api_key=api_key, base_url=OPENAI_BASE_URL if direct else OPENROUTER_BASE_URL)
 
 
 def _merge_api_usage_tokens(
@@ -147,11 +153,11 @@ def _message_content_from_openai_response(response: Any) -> str:
     """Return the first assistant message content from a chat completion."""
     choices = getattr(response, "choices", None)
     if not choices:
-        raise ValueError("OpenRouter response did not include any choices.")
+        raise ValueError("Translation response did not include any choices.")
     message = _response_field(choices[0], "message")
     content = _response_field(message, "content")
     if not isinstance(content, str):
-        raise ValueError("OpenRouter response message did not include text content.")
+        raise ValueError("Translation response message did not include text content.")
     return content
 
 
@@ -160,39 +166,46 @@ def _request_json_translation(
     translation_model: str,
     label: str = "Translation",
 ) -> Tuple[Optional[Any], Optional[Dict[str, Any]]]:
-    """Request one untrusted JSON response from OpenRouter."""
+    """Request one untrusted JSON response from the selected provider."""
+    provider = translation_provider(translation_model)
+    model = translation_model.strip()
+    options: Dict[str, Any] = {}
+    if provider == "OpenAI":
+        model = model.removeprefix(OPENAI_PREFIX).strip()
+        if not model:
+            return None, {_CONFIGURATION_ERROR: "Expected an OpenAI model ID after 'openai:'."}
+    else:
+        options["temperature"] = 0
+        options["extra_body"] = {"provider": OPENROUTER_PROVIDER_ROUTING}
     try:
-        client = _make_openrouter_client()
+        client = _make_translation_client(provider)
     except (RuntimeError, ValueError) as exc:
         print(f"Error: {exc}")
         return None, {_CONFIGURATION_ERROR: str(exc)}
 
-    response_text = ""
     usage: Optional[Dict[str, Any]] = None
     try:
         counts = _request_counts.get()
         if counts is not None:
             counts[label] = counts.get(label, 0) + 1
         response = client.chat.completions.create(
-            model=translation_model,
+            model=model,
             messages=[{"role": "user", "content": prompt_text}],
-            temperature=0,
             response_format={"type": "json_object"},
-            extra_body={"provider": OPENROUTER_PROVIDER_ROUTING},
+            **options,
         )
         usage = _usage_from_openai_response(response)
         _log_translation_api_tokens(f"{label} API tokens", usage)
         response_text = _message_content_from_openai_response(response)
         return json.loads(response_text, object_pairs_hook=_JSONObject), usage
     except json.JSONDecodeError as exc:
-        print(
-            f"Warning: Failed to decode JSON from the model's response: {exc}. "
-            f"Preview: {response_text[:200]!r}"
-        )
+        print(f"Warning: Invalid {provider} JSON at character {exc.pos}.")
         return None, usage
     except Exception as exc:
         action = "chunk" if label == "Translation" else label.lower()
-        print(f"An unexpected error occurred during {action} translation: {exc}")
+        status = getattr(exc, "status_code", None)
+        detail = f"HTTP {status}" if isinstance(status, int) else type(exc).__name__
+        print(f"{provider} {action} translation failed ({detail}).")
         return None, usage
 
 
@@ -325,7 +338,7 @@ def review_source_sentence_boundaries(
     *,
     translation_model: str,
 ) -> Optional[Any]:
-    """Ask OpenRouter for one untrusted batch of ambiguous boundary decisions."""
+    """Request one untrusted batch of ambiguous boundary decisions."""
     prompt = build_source_boundary_review_prompt(candidates)
     response, _usage = _request_json_translation(
         prompt,
@@ -507,7 +520,7 @@ def translate_segments(
     Args:
         segments: A list of transcribed segments.
         target_language: The target language for the translation.
-        translation_model: The OpenRouter model slug to use for translation.
+        translation_model: OpenRouter slug or openai:<model> for direct OpenAI.
         reference_material: Optional reference text for context-aware translation.
         locked_terms: Optional source-to-target terms enforced by the gate.
         accepted_chunk_loader: Optional source of previously accepted chunks.

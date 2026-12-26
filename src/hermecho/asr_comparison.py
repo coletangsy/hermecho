@@ -15,6 +15,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Optional, Sequence, TypeGuard
 
+from .translation import translation_provider
 from .utils import is_finite_number
 
 
@@ -159,13 +160,14 @@ def _shared_options_are_valid(shared: dict[str, Any], model: str) -> bool:
             for field in ("reference_file", "locked_terms_file")
         )
         or not isinstance(translation, dict)
-        or translation.get("provider") != "OpenRouter"
         or not all(
             _nonempty_text(translation.get(field))
             for field in ("model", "target_language")
         )
         or not _subtitle_style_is_valid(subtitle_style)
     ):
+        return False
+    if translation.get("provider") != translation_provider(translation["model"]):
         return False
     if not isinstance(options, dict):
         return False
@@ -383,7 +385,7 @@ def _manifest(config: ComparisonConfig, range_path: Path) -> dict[str, Any]:
                 "locked_terms_file": str(config.locked_terms_file),
             },
             "translation": {
-                "provider": "OpenRouter",
+                "provider": translation_provider(config.translation_model),
                 "model": config.translation_model,
                 "target_language": config.target_language,
             },

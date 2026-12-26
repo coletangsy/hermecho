@@ -6,14 +6,16 @@ import math
 import os
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from uuid import uuid4
 from typing import Any, Optional
 
 from tqdm import trange
 
-from .checkpoints import CheckpointStore, fingerprint_data, fingerprint_file
+from .checkpoints import CheckpointStore, fingerprint_data, fingerprint_file, load_gpt_text, save_gpt_text
+from .gpt_alignment import align_transcript, validate_timing
+from .gpt_transcription import GPT_TRANSCRIPTION_MODEL, detect_silences, transcribe_gpt
 from .openrouter_transcription import (
     DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
     TRANSCRIPTION_ASSEMBLY_RULES,
@@ -27,6 +29,7 @@ from .subtitles import (
 )
 from .sentence_first import (
     SentenceFirstError,
+    SourceTimingDiagnostic,
     build_source_sentences,
     diagnose_source_word_timing,
     validate_source_words,
@@ -76,6 +79,8 @@ class PipelineConfig:
     stage_cooldown: int = 60
     force: bool = False
     source_srt: Optional[str] = None
+    transcription_keywords: Optional[list[str]] = None
+    transcription_prompt: Optional[str] = None
 
 
 def _stage_banner(current: int, total: int, label: str) -> None:
@@ -111,6 +116,9 @@ def _process_video(config: PipelineConfig) -> bool:
         config.model,
         comparison_evidence_dir,
     )
+    hybrid = transcription_backend == "gpt-transcribe"
+    if hybrid and config.language is None:
+        config = replace(config, language="ko")
     error = _transcription_error(config, transcription_backend)
     if error:
         print(f"Error: {error}")
@@ -147,10 +155,19 @@ def _process_video(config: PipelineConfig) -> bool:
 
         next_stage("Transcribing Audio")
         emit_progress("transcription", "running", "Transcribing audio")
-        result = _transcribe(config, transcription_backend, audio_path, checkpoint_store)
+        result = _transcribe(config, "mlx" if hybrid else transcription_backend, audio_path, checkpoint_store)
         if result is None:
             return False
         transcription_segments, transcription_fingerprint = result
+        base = _output_base(output_dir, video_name)
+        if hybrid:
+            try:
+                transcription_segments = _align_gpt(config, audio_path, video_path, output_dir, transcription_segments)
+            except (RuntimeError, ValueError, OSError) as error:
+                print(f"GPT-Transcribe blocked: {error}")
+                emit_progress("transcription", "error", str(error))
+                return False
+            timing_diagnostics = _report_alignment(base, transcription_segments)
         emit_progress(
             "transcription", "complete", "Audio transcribed",
             current=len(transcription_segments), total=len(transcription_segments), pct=100,
@@ -158,12 +175,11 @@ def _process_video(config: PipelineConfig) -> bool:
         _print_segments(f"Original Transcription ({config.language or 'auto'})", transcription_segments)
 
         if config.transcribe_only:
-            transcript = [
+            transcript = transcription_segments if hybrid else [
                 segment for segment in split_long_segments(transcription_segments)
                 if segment.get("text", "").strip() != "[no speech]"
             ]
             _print_segments("Transcription after Splitting", transcript)
-            base = _output_base(output_dir, video_name)
             next_stage("Writing Transcript SRT")
             _write_srt(transcript, base + "_transcript.srt", "source_srt_write", "transcript")
             print("Transcribe-only mode: done (no translation or burn-in).")
@@ -176,18 +192,20 @@ def _process_video(config: PipelineConfig) -> bool:
             emit_progress("translation_gate", "error", "Locked Terms configuration is invalid")
             return False
 
-        timing_diagnostics = diagnose_source_word_timing(transcription_segments)
-        try:
-            source = _group_sentences(
-                transcription_segments, transcription_fingerprint, checkpoint_store, config.force
-            )
-        except SentenceFirstError as error:
-            print(f"Sentence-first delivery blocked: {error}")
-            emit_progress("subtitle_delivery", "error", str(error))
-            return False
+        if hybrid:
+            source = transcription_segments
+        else:
+            timing_diagnostics = diagnose_source_word_timing(transcription_segments)
+            try:
+                source = _group_sentences(
+                    transcription_segments, transcription_fingerprint, checkpoint_store, config.force
+                )
+            except SentenceFirstError as error:
+                print(f"Sentence-first delivery blocked: {error}")
+                emit_progress("subtitle_delivery", "error", str(error))
+                return False
         _print_segments("Source Sentences", source)
 
-        base = _output_base(output_dir, video_name)
         is_portrait = is_portrait_video(video_path)
         if config.save_source_transcript:
             _write_srt(source, base + "_transcript_source.srt", "source_srt_write", "source transcript")
@@ -266,7 +284,12 @@ def _process_source_srt(config: PipelineConfig) -> None:
 
 
 def _transcription_error(config: PipelineConfig, backend: str) -> Optional[str]:
-    if backend == "mlx":
+    if backend == "gpt-transcribe":
+        if not os.getenv("OPENAI_API_KEY", "").strip():
+            return "OPENAI_API_KEY is required for GPT-Transcribe."
+        if config.language not in (None, "ko"):
+            return "GPT-Transcribe alignment currently supports Korean (--language ko)."
+    if backend in ("mlx", "gpt-transcribe"):
         return validate_mlx_backend(config.model)
     if backend == "openrouter":
         if not os.getenv("OPENROUTER_API_KEY", "").strip():
@@ -334,7 +357,7 @@ def _transcribe(
             emit_progress("transcription", "error", str(error))
             return None
 
-    if backend == "mlx" and not config.transcribe_only:
+    if backend == "mlx" and not config.transcribe_only and config.transcription_backend != "gpt-transcribe":
         try:
             repaired = repair_mlx_word_timing(
                 audio_path, segments, config.model, config.language, config.temperature,
@@ -348,6 +371,42 @@ def _transcribe(
             emit_progress("transcription", "error", str(error))
             return None
     return segments, key
+
+
+def _align_gpt(
+    config: PipelineConfig, audio_path: str, video_path: str, output_dir: str, segments: list[dict],
+) -> list[dict]:
+    """Validate local timing before any upload. Cache text independently of alignment."""
+    validate_timing(segments)
+    silences = detect_silences(video_path)
+    keywords = tuple(config.transcription_keywords or ())
+    key = fingerprint_data({
+        "model": GPT_TRANSCRIPTION_MODEL, "audio": fingerprint_file(audio_path),
+        "language": config.language, "keywords": keywords, "prompt": config.transcription_prompt,
+    })
+    path = os.path.join(output_dir, ".gpt-transcribe.json")
+    text = None if config.force else load_gpt_text(path, key)
+    if text is None:
+        text = transcribe_gpt(audio_path, config.language, keywords, config.transcription_prompt)
+        save_gpt_text(path, key, text)
+    else:
+        print("Reusing GPT-Transcribe text checkpoint.")
+    return align_transcript(text, segments, silences)
+
+
+def _report_alignment(base: str, cues: list[dict]) -> list[SourceTimingDiagnostic]:
+    weak_below = 0.65
+    findings = [
+        SourceTimingDiagnostic("weak_alignment", cue["start"], cue["end"],
+                               f"Cue {i}: {cue['match']:.0%} text match with local Whisper.")
+        for i, cue in enumerate(cues, 1) if cue["match"] < weak_below
+    ]
+    path = base + "_alignment.json"
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump({"text_model": GPT_TRANSCRIPTION_MODEL, "timing": "estimated-mlx-large-v3-silence",
+                   "weak_below": weak_below, "cues": cues}, handle, ensure_ascii=False, allow_nan=False, indent=2)
+    print(f"Estimated MLX caption timing. Review {len(findings)} weak matches in {path}")
+    return findings
 
 
 def _group_sentences(

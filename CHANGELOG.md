@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Ask the translator to preserve short names and resolve ambiguous names and titles in context. Custom references no longer receive built-in tripleS name examples.
 - Moved owner assignment and merged remote branch cleanup from GitHub Actions to local commands.
 - Separated word timing validation and assembly from provider requests while keeping existing imports and checkpoint formats.
 
@@ -15,7 +16,9 @@
 
 ### Added
 
+- Support direct OpenAI subtitle translation with `--translation_model openai:<model>` and `OPENAI_API_KEY`. Existing model slugs continue to use OpenRouter.
 - Allow the local Whisper backend to load `large-v3.pt` from a configured directory, including an external drive.
+- Add opt-in Korean GPT-Transcribe with local MLX timing, explicit hints, separate text reuse and alignment warnings.
 - Added merged same-repository branch cleanup with pre-delete branch checks, an explicit SHA lease, and 22 regression tests.
 
 ### Changed

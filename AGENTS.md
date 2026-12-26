@@ -5,7 +5,7 @@
 - CLI entrypoint: `src/main.py` is a compatibility wrapper; packaged CLI code lives in `src/hermecho/cli.py`.
 - Pipeline orchestration lives in `src/hermecho/pipeline.py`.
 - Pipeline modules: `transcription.py`, `translation.py`, `subtitles.py`, and `video_processing.py`.
-- Translation uses OpenRouter through the OpenAI-compatible `openai` package. The former Gemini SDK helper was removed; do not add new runtime dependencies on `gemini_sdk.py`.
+- Translation uses the `openai` package for OpenRouter slugs and direct OpenAI selectors (`openai:<model>`). Keep routing and keys separate. Do not add new runtime dependencies on `gemini_sdk.py`.
 - Shared helpers live in `prompts.py`, `progress.py`, and `utils.py`.
 - Tests live in `tests/` (notably `test_main_cli.py`, `test_transcription.py`, `test_translation.py`, and `test_video_processing.py`).
 - Runtime folders: `input/` for source media, `output/` for generated artifacts, and `references/` for glossary/context files.
@@ -57,7 +57,7 @@ On macOS, use the default `Heiti TC` font for burn-in; `PingFang TC` may render 
   - sample output path or screenshots only when UI/output formatting changes are relevant
 
 ## Security & Configuration Tips
-- Keep secrets in `.env` only (`OPENROUTER_API_KEY`); never commit keys.
+- Keep secrets in `.env` only (`OPENROUTER_API_KEY`, `OPENAI_API_KEY`). Never commit keys.
 - Avoid committing large generated artifacts under `output/` unless explicitly required for review.
 
 ## Agent skills

@@ -8,6 +8,7 @@ from unittest.mock import patch
 from hermecho import cli
 from hermecho.asr_comparison import (
     ComparisonConfig,
+    _manifest,
     evidence_allows_mlx,
     run_comparison,
 )
@@ -259,8 +260,56 @@ class TestAsrComparisonEvidence(unittest.TestCase):
             self.assertFalse(evidence_allows_mlx(evidence_dir, model="large"))
             self.assertFalse(evidence_allows_mlx(evidence_dir, model="large-v3"))
 
+    def test_evidence_requires_provider_to_match_translation_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence_dir = Path(tmp)
+            self._write_evidence(evidence_dir)
+            manifest_path = evidence_dir / "manifest.json"
+
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["shared"]["translation"]["provider"] = "OpenAI"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertFalse(evidence_allows_mlx(evidence_dir, model="large"))
+
+            manifest["shared"]["translation"]["provider"] = "OpenRouter"
+            manifest["shared"]["translation"]["model"] = "openai/gpt-5"
+            manifest["shared"]["effective_cli_options"]["translation_model"] = "openai/gpt-5"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertTrue(evidence_allows_mlx(evidence_dir, model="large"))
+
+            manifest["shared"]["translation"]["model"] = "openai:gpt-5"
+            manifest["shared"]["effective_cli_options"]["translation_model"] = "openai:gpt-5"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertFalse(evidence_allows_mlx(evidence_dir, model="large"))
+
+            manifest["shared"]["translation"]["provider"] = "OpenAI"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertTrue(evidence_allows_mlx(evidence_dir, model="large"))
+
 
 class TestComparisonRun(unittest.TestCase):
+    def test_manifest_provider_uses_explicit_openai_prefix_without_changing_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "20251231_w-yGSP1c3bg.mp4"
+            range_path = root / "media_range.mp4"
+            source.write_bytes(b"video")
+            range_path.write_bytes(b"video")
+            config = ComparisonConfig(
+                video_path=source,
+                output_dir=root / "comparison",
+                translation_model="openai:gpt-5",
+            )
+
+            manifest = _manifest(config, range_path)
+
+            self.assertEqual(manifest["shared"]["translation"]["provider"], "OpenAI")
+            self.assertEqual(manifest["shared"]["translation"]["model"], "openai:gpt-5")
+            self.assertEqual(
+                manifest["shared"]["effective_cli_options"]["translation_model"],
+                "openai:gpt-5",
+            )
+
     def test_run_reports_child_output_when_warmup_exits_before_transcription(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

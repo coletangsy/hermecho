@@ -4,6 +4,21 @@
 
 Hermecho turns Korean-audio video or explicitly imported source subtitles into Traditional Chinese (Taiwan) subtitles and, optionally, a burned-in MP4. It is a local CLI with external model and media-tool boundaries. The normal transcription backend is local Whisper. Uploading audio to OpenRouter requires the explicit OpenRouter backend flag and credentials.
 
+## GPT-Transcribe for Korean
+
+Only explicit `--transcription-backend gpt-transcribe` enables OpenAI audio upload.
+The pipeline validates local MLX timing and runs FFmpeg silence detection first.
+`gpt_transcription.py` sends audio and optional hints directly to OpenAI.
+The atomic `.gpt-transcribe.json` text checkpoint is independent of MLX timing,
+grouping and translation. `checkpoints.py` validates the stored text and digest
+before comparing request fingerprints. A damaged record blocks a new upload
+even when hints have changed, unless the operator explicitly uses `--force`.
+`gpt_alignment.py` matches normalized characters in
+order and uses pauses to estimate cue boundaries while retaining the GPT wording.
+These cues bypass word-based grouping. The alignment report retains match scores
+and the translated bundle has empty word evidence and warns on weak matches.
+Translation still fingerprints the complete aligned source and its own settings.
+
 ## Pipeline
 
 ```text
@@ -34,7 +49,7 @@ The installed command runs `src/hermecho/cli.py`. The compatibility entry point 
 | CLI and orchestration | `cli.py` uses the defaults from `PipelineConfig` in `pipeline.py`, with a CLI-specific font directory. The pipeline owns a temporary directory for each video job, passes a fresh MP3 path to FFmpeg, and removes the directory on exit. It selects the input path and coordinates progress through `progress.py`. |
 | Transcription | `transcription.py` selects the backend and runs local Whisper or MLX. `openrouter_transcription.py` manages remote chunks, timestamp recovery and request accounting. `word_timing.py` validates and joins word evidence for remote and local recovery. Existing helper imports remain available through `openrouter_transcription.py`. |
 | Source timing | `sentence_first.py` validates Source Words and groups them into sentences. `subtitle_bundle.py` reads imported SRT cues directly, preserving their boundaries. |
-| Translation | `prompts.py` builds requests. `translation.py` validates translated IDs and Locked Terms, retries rejected entries and restores markers. `utils.py` loads reference material and provides shared validators. |
+| Translation | `prompts.py` builds requests. `translation.py` sends `openai:<model>` directly to OpenAI and other slugs to OpenRouter with separate credentials. It validates translated IDs and Locked Terms, retries rejected entries and restores markers. The full selector stays in the translation fingerprint and comparison metadata. `utils.py` loads reference material and provides shared validators. |
 | Resume | `checkpoints.py` validates records on load and before saving. Each stage checks its fingerprint. A cached grouping still requires valid transcription words. |
 | Output | `subtitles.py` generates SRT and measures presentation quality. `subtitle_bundle.py` pairs cues, records diagnostics and calculates visible intervals. `video_processing.py` runs FFmpeg and ffprobe. |
 
