@@ -1,6 +1,6 @@
 # Hermecho
 
-Hermecho translates videos with Korean audio into Traditional Chinese (Taiwan) subtitles. It supports local transcription or explicitly selected OpenRouter ASR, translates through OpenRouter or OpenAI, writes timestamped SRT files, and can hard-burn subtitles into a translated MP4.
+Hermecho translates videos with Korean audio into Traditional Chinese (Taiwan) subtitles. It supports local transcription or explicitly selected OpenRouter ASR or GPT-Transcribe, translates through OpenRouter or OpenAI, writes timestamped SRT files, and can hard-burn subtitles into a translated MP4.
 
 ## Maintainer Documentation
 
@@ -213,6 +213,38 @@ Sentence-first delivery is the supported translated-subtitle path after the appr
 hermecho clip.mp4
 ```
 
+For Korean recordings on Apple Silicon, install the MLX extra and set
+`OPENAI_API_KEY` in the ignored `.env`. Select GPT-Transcribe explicitly.
+
+```bash
+hermecho clip.mp4 --transcription-backend gpt-transcribe --language ko \
+  --transcription-keyword tripleS --transcription-keyword WAV \
+  --transcription-prompt "A conversation with fans." --transcribe-only
+```
+
+This experimental mode uses local MLX Whisper large-v3 word timings and FFmpeg
+silence detection. It sends the complete extracted MP3 (project limit 25 MB),
+Korean language hint and any supplied keywords and prompt to OpenAI in one
+billable request. Translation references are separate. Replace
+`--transcribe-only` with `--srt-only --save-source-transcript` for paired SRTs.
+Translation still uses the selected translation model and its credentials.
+
+Review `*_alignment.json` for estimated caption times and text match fractions.
+Matches below 65% also appear as warnings in translated bundles. These scores
+measure text agreement with Whisper, not timing accuracy. Check names, pauses
+and repeated phrases against playback. No OpenAI word timestamps are implied.
+Unusable timing or a failed request stops this mode without provider fallback.
+
+Use short clips. Alignment supports up to 5,000 whitespace-separated tokens
+and 10,000 normalized characters per transcript. The two character counts
+multiplied together must fit within 20 million cells. Limits that depend on
+GPT output can only be checked after the request.
+
+The local `.gpt-transcribe.json` contains private transcript text. Matching
+audio, model, language, keywords and prompt reuse it even after alignment fails.
+Changing those inputs or using `--force` can cause a new upload and charge.
+`--source-srt` bypasses transcription and `auto` stays local.
+
 Select OpenRouter transcription explicitly for source SRT or translated output:
 
 ```bash
@@ -324,9 +356,10 @@ Run `hermecho --help` for the full list.
 | --- | --- |
 | `video_filename` | File name inside `--input_dir`. |
 | `--model` | Whisper model size, default `large`. |
-| `--transcription-backend` | `auto`, `whisper`, Apple-Silicon-only `mlx`, or explicit `openrouter`. `auto` selects MLX only with approved faster local comparison evidence; otherwise it uses Whisper. MLX supports `large` / `large-v3` as large-v3. |
+| `--transcription-backend` | `auto`, `whisper`, Apple-Silicon-only `mlx`, or explicit `openrouter` or `gpt-transcribe`. `auto` selects MLX only with approved faster local comparison evidence; otherwise it uses Whisper. MLX supports `large` / `large-v3` as large-v3. |
 | `--transcription-model` | OpenRouter ASR model slug, default `microsoft/mai-transcribe-2`; only used with the `openrouter` backend. |
-| `--language` | Source audio language, auto-detected by default. |
+| `--transcription-keyword`, `--transcription-prompt` | Optional GPT-Transcribe hints. Repeat the keyword flag for multiple terms. |
+| `--language` | Auto-detected by default except GPT-Transcribe, which currently uses Korean only (`ko`). |
 | `--target_language` | Translation target, default `Traditional Chinese (Taiwan)`. |
 | `--translation_model` | OpenRouter model slug (default `deepseek/deepseek-v4.1-flash`) or `openai:<model>` for direct OpenAI. |
 | `--reference_file` | Translation reference material, default `references/tripleS.md`. |

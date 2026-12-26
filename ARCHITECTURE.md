@@ -4,6 +4,18 @@
 
 Hermecho turns Korean-audio video or explicitly imported source subtitles into Traditional Chinese (Taiwan) subtitles and, optionally, a burned-in MP4. It is a local CLI with external model and media-tool boundaries. The normal transcription backend is local Whisper. Uploading audio to OpenRouter requires the explicit OpenRouter backend flag and credentials.
 
+## GPT-Transcribe for Korean
+
+Only explicit `--transcription-backend gpt-transcribe` enables OpenAI audio upload.
+The pipeline validates local MLX timing and runs FFmpeg silence detection first.
+`gpt_transcription.py` sends audio and optional hints directly to OpenAI.
+The atomic `.gpt-transcribe.json` text checkpoint is independent of MLX timing,
+grouping and translation. `gpt_alignment.py` matches normalized characters in
+order and uses pauses to estimate cue boundaries while retaining the GPT wording.
+These cues bypass word-based grouping. The alignment report retains match scores
+and the translated bundle has empty word evidence and warns on weak matches.
+Translation still fingerprints the complete aligned source and its own settings.
+
 ## Pipeline
 
 ```text

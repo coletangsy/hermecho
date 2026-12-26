@@ -186,6 +186,31 @@ def _is_checkpoint_state(value: Any) -> bool:
     )
 
 
+def write_checkpoint(path: str, state: Dict[str, Any]) -> None:
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    descriptor, temporary_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}.",
+        suffix=".tmp",
+        dir=directory,
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as temporary_file:
+            json.dump(
+                state,
+                temporary_file,
+                ensure_ascii=False,
+                sort_keys=True,
+                allow_nan=False,
+            )
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.unlink(temporary_path)
+
+
 class CheckpointStore:
     """Validate records on file load and before saving, and return independent copies."""
 
@@ -203,28 +228,7 @@ class CheckpointStore:
 
     def _write_state(self, state: Dict[str, Any]) -> None:
         """Publish a replacement snapshot only after the atomic write succeeds."""
-        directory = os.path.dirname(os.path.abspath(self.path))
-        os.makedirs(directory, exist_ok=True)
-        descriptor, temporary_path = tempfile.mkstemp(
-            prefix=f".{os.path.basename(self.path)}.",
-            suffix=".tmp",
-            dir=directory,
-        )
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as temporary_file:
-                json.dump(
-                    state,
-                    temporary_file,
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    allow_nan=False,
-                )
-                temporary_file.flush()
-                os.fsync(temporary_file.fileno())
-            os.replace(temporary_path, self.path)
-        finally:
-            if os.path.exists(temporary_path):
-                os.unlink(temporary_path)
+        write_checkpoint(self.path, state)
         self._state = state
 
     def load_transcription(
