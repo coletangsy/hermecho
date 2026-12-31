@@ -20,7 +20,7 @@ Hermecho translates videos with Korean audio into Traditional Chinese (Taiwan) s
 - `ffmpeg` subtitle-filter detection before burn-in.
 - Source and translated SRT preserve every cue and identical millisecond timing, including zero-duration cues.
 - Source Boundary Review, Alignment, and Fit Repair are absent from production generation. LLM requests are limited to translation and its necessary response retries.
-- Every translated run writes a versioned `*_subtitle_bundle.json` with explicit source references, grouping/timing policy, source fingerprint, diagnostics, and render omissions.
+- Translated runs write a versioned `*_subtitle_bundle.json` with source references, timing policy, fingerprint, diagnostics and render omissions unless you select `--paired-srt-only`.
 - Rendering uses a separate visible-interval SRT. Zero/reversed/outside-video cues are omitted with reasons; overlaps and long translations remain. Saved SRT is never shortened or retimed.
 - `--source-srt captions.srt` translates explicitly imported source subtitles without ASR or invented Source Words.
 
@@ -188,6 +188,7 @@ Common modes:
 ```bash
 hermecho clip.mp4 --transcribe-only
 hermecho clip.mp4 --srt-only
+hermecho clip.mp4 --paired-srt-only
 hermecho clip.mp4 --save-source-transcript
 hermecho clip.mp4 --input_dir ./videos --output_dir ./exports
 ```
@@ -226,10 +227,12 @@ This experimental mode uses local MLX Whisper large-v3 word timings and FFmpeg
 silence detection. It sends the complete extracted MP3 (project limit 25 MB),
 Korean language hint and any supplied keywords and prompt to OpenAI in one
 billable request. Translation references are separate. Replace
-`--transcribe-only` with `--srt-only --save-source-transcript` for paired SRTs.
+`--transcribe-only` with `--srt-only --save-source-transcript` for paired SRTs
+with reports and resume support. With `--paired-srt-only`, alignment still runs
+and prints a weak-match count. Reports and checkpoints are not retained.
 Translation still uses the selected translation model and its credentials.
 
-Review `*_alignment.json` for estimated caption times and text match fractions.
+When reports are enabled, review `*_alignment.json` for estimated caption times and text match fractions.
 Matches below 65% also appear as warnings in translated bundles. These scores
 measure text agreement with Whisper, not timing accuracy. Check names, pauses
 and repeated phrases against playback. No OpenAI word timestamps are implied.
@@ -240,7 +243,7 @@ and 10,000 normalized characters per transcript. The two character counts
 multiplied together must fit within 20 million cells. Limits that depend on
 GPT output can only be checked after the request.
 
-The local `.gpt-transcribe.json` contains private transcript text. Matching
+Outside paired-only mode, the local `.gpt-transcribe.json` contains private transcript text. Matching
 audio, model, language, keywords and prompt reuse it even after alignment fails.
 Changing those inputs or using `--force` can cause a new upload and charge.
 `--source-srt` bypasses transcription and `auto` stays local.
@@ -370,6 +373,7 @@ Run `hermecho --help` for the full list.
 | `--transcribe-only` | Write source-language SRT and stop. |
 | `--source-srt` | Translate a source SRT without ASR, preserving all cues and times. |
 | `--srt-only` | Write translated SRT and skip video burn-in. |
+| `--paired-srt-only` | Write only the source and translated SRTs directly in `--output_dir`. Each run starts fresh. |
 | `--save-source-transcript` | Also write source-language SRT during a translated run. |
 | `--font_name`, `--font_size`, `--outline_width`, `--box_background` | Burn-in subtitle styling. Font defaults to `Heiti TC`. |
 | `--fonts-dir` | Font directory for FFmpeg; defaults to the macOS MobileAsset font directory. |
@@ -381,7 +385,20 @@ Run `hermecho --help` for the full list.
 
 Video jobs extract audio into a private temporary directory for each run. Cleanup removes only that directory and preserves any MP3 beside the input video.
 
-Hermecho writes timestamped files under `output/<video_basename>/`. Each generation has a `YYYYMMDD_HHMMSS` timestamp and a unique suffix.
+### Paired SRT export
+
+```bash
+hermecho clip.mp4 --paired-srt-only --output_dir exports
+hermecho clip.mp4 --source-srt captions.srt --paired-srt-only --output_dir exports
+```
+
+Both commands add exactly two files directly in `exports/` (default directory `output/`). They share the video basename, `YYYYMMDD_HHMMSS` timestamp and unique suffix, even for an absolute or nested input path. The files end in `_transcript_source.srt` and `_subtitles.srt`. They use the same cues and times as `--srt-only --save-source-transcript`. Existing files stay in place. You cannot combine this mode with `--transcribe-only`.
+
+The pipeline skips rendering, bundles and reports. It discards temporary checkpoints on success or failure. **Retries start fresh and can repeat paid audio uploads and translation requests**, even without `--force`. Use `--srt-only --save-source-transcript` if you need diagnostics or automatic resume.
+
+### Standard outputs and checkpoints
+
+Other modes write timestamped files under `output/<video_basename>/`. Each generation has a `YYYYMMDD_HHMMSS` timestamp and a unique suffix.
 
 - `--transcribe-only` writes `*_transcript.srt` and stops.
 - Translation from video writes `*_subtitles.srt`, `*_subtitle_bundle.json` and `*_delivery_gate.txt`. Add `--save-source-transcript` for `*_transcript_source.srt`.

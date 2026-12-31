@@ -6,6 +6,7 @@ import math
 import os
 import tempfile
 import time
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
 from uuid import uuid4
@@ -26,6 +27,7 @@ from .subtitles import (
     delivery_profile_for_orientation,
     generate_srt,
     split_long_segments,
+    write_srt_contents,
 )
 from .sentence_first import (
     SentenceFirstError,
@@ -81,6 +83,7 @@ class PipelineConfig:
     source_srt: Optional[str] = None
     transcription_keywords: Optional[list[str]] = None
     transcription_prompt: Optional[str] = None
+    paired_srt_only: bool = False
 
 
 def _stage_banner(current: int, total: int, label: str) -> None:
@@ -101,14 +104,24 @@ def _stage_cooldown(seconds: int) -> None:
 
 def process_video(config: PipelineConfig) -> bool:
     """Return True on completion and False when a stage blocks the job."""
-    with track_translation_requests():
-        return _process_video(config)
+    if config.paired_srt_only and config.transcribe_only:
+        raise ValueError("--paired-srt-only cannot be combined with --transcribe-only")
+    if config.paired_srt_only:
+        video_name = os.path.splitext(os.path.basename(config.video_filename))[0]
+        output_dir = config.output_dir
+        workspace = tempfile.TemporaryDirectory(prefix="hermecho-")
+    else:
+        video_name = os.path.splitext(config.video_filename)[0]
+        output_dir = os.path.join(config.output_dir, video_name)
+        workspace = nullcontext(output_dir)
+    with track_translation_requests(), workspace as work_dir:
+        return _process_video(config, video_name, output_dir, work_dir)
 
 
-def _process_video(config: PipelineConfig) -> bool:
+def _process_video(config: PipelineConfig, video_name: str, output_dir: str, work_dir: str) -> bool:
     """Run the configured Hermecho video translation pipeline."""
     if config.source_srt:
-        _process_source_srt(config)
+        _process_source_srt(config, video_name, output_dir, work_dir)
         return True
     comparison_evidence_dir = os.path.join(config.output_dir, "asr-comparison")
     transcription_backend = resolve_transcription_backend(
@@ -126,7 +139,7 @@ def _process_video(config: PipelineConfig) -> bool:
         return False
 
     total_stages = 3 if config.transcribe_only else 4
-    if not config.transcribe_only and not config.srt_only:
+    if not (config.transcribe_only or config.srt_only or config.paired_srt_only):
         total_stages += 1
 
     stage = 0
@@ -140,10 +153,8 @@ def _process_video(config: PipelineConfig) -> bool:
 
     next_stage("Extracting Audio")
     video_path = os.path.abspath(os.path.join(config.input_dir, config.video_filename))
-    video_name = os.path.splitext(config.video_filename)[0]
-    output_dir = os.path.join(config.output_dir, video_name)
     checkpoint_store = CheckpointStore(
-        os.path.join(output_dir, ".hermecho-checkpoint.json")
+        os.path.join(work_dir, ".hermecho-checkpoint.json")
     )
     emit_progress("audio_extraction", "running", "Extracting audio")
     with tempfile.TemporaryDirectory(prefix="hermecho-") as audio_dir:
@@ -162,12 +173,12 @@ def _process_video(config: PipelineConfig) -> bool:
         base = _output_base(output_dir, video_name)
         if hybrid:
             try:
-                transcription_segments = _align_gpt(config, audio_path, video_path, output_dir, transcription_segments)
+                transcription_segments = _align_gpt(config, audio_path, video_path, work_dir, transcription_segments)
             except (RuntimeError, ValueError, OSError) as error:
                 print(f"GPT-Transcribe blocked: {error}")
                 emit_progress("transcription", "error", str(error))
                 return False
-            timing_diagnostics = _report_alignment(base, transcription_segments)
+            timing_diagnostics = _report_alignment(None if config.paired_srt_only else base, transcription_segments)
         emit_progress(
             "transcription", "complete", "Audio transcribed",
             current=len(transcription_segments), total=len(transcription_segments), pct=100,
@@ -206,8 +217,8 @@ def _process_video(config: PipelineConfig) -> bool:
                 return False
         _print_segments("Source Sentences", source)
 
-        is_portrait = is_portrait_video(video_path)
-        if config.save_source_transcript:
+        is_portrait = not config.paired_srt_only and is_portrait_video(video_path)
+        if config.save_source_transcript and not config.paired_srt_only:
             _write_srt(source, base + "_transcript_source.srt", "source_srt_write", "source transcript")
 
         label = f"Translating to {config.target_language}"
@@ -225,6 +236,10 @@ def _process_video(config: PipelineConfig) -> bool:
         )
         _print_segments(f"Translation ({config.target_language})", translated)
         cues = preserve_source_translation(source, translated)
+        if config.paired_srt_only:
+            next_stage("Writing Paired SRTs")
+            _write_pair(base, source, cues)
+            return True
         duration = _video_duration_seconds(video_path)
         bundle = write_bundle(
             base + "_subtitle_bundle.json", source, cues,
@@ -250,7 +265,7 @@ def _process_video(config: PipelineConfig) -> bool:
         return True
 
 
-def _process_source_srt(config: PipelineConfig) -> None:
+def _process_source_srt(config: PipelineConfig, video_name: str, output_dir: str, work_dir: str) -> None:
     """Translate explicitly imported source captions without ASR or invented words."""
     if config.source_srt is None:
         raise ValueError("Source SRT path is required")
@@ -259,16 +274,17 @@ def _process_source_srt(config: PipelineConfig) -> None:
     locked = load_locked_terms(config.locked_terms_file)
     if locked is None:
         raise ValueError("Locked Terms configuration is invalid")
-    video_name = os.path.splitext(config.video_filename)[0]
-    output_dir = os.path.join(config.output_dir, video_name)
-    os.makedirs(output_dir, exist_ok=True)
-    store = CheckpointStore(os.path.join(output_dir, ".hermecho-checkpoint.json"))
+    os.makedirs(work_dir, exist_ok=True)
+    store = CheckpointStore(os.path.join(work_dir, ".hermecho-checkpoint.json"))
     translated = _translate(config, store, source, reference, locked)
     if translated is None:
         raise ValueError("Translation Gate blocked final SRT/video delivery")
     cues = preserve_source_translation(source, translated)
     video_path = os.path.abspath(os.path.join(config.input_dir, config.video_filename))
     base = _output_base(output_dir, video_name)
+    if config.paired_srt_only:
+        _write_pair(base, source, cues)
+        return
     generate_srt(source, base + "_transcript_source.srt")
     generate_srt(cues, base + "_subtitles.srt")
     duration = _video_duration_seconds(video_path)
@@ -394,13 +410,16 @@ def _align_gpt(
     return align_transcript(text, segments, silences)
 
 
-def _report_alignment(base: str, cues: list[dict]) -> list[SourceTimingDiagnostic]:
+def _report_alignment(base: Optional[str], cues: list[dict]) -> list[SourceTimingDiagnostic]:
     weak_below = 0.65
     findings = [
         SourceTimingDiagnostic("weak_alignment", cue["start"], cue["end"],
                                f"Cue {i}: {cue['match']:.0%} text match with local Whisper.")
         for i, cue in enumerate(cues, 1) if cue["match"] < weak_below
     ]
+    if base is None:
+        print(f"Estimated MLX caption timing. Found {len(findings)} weak matches.")
+        return findings
     path = base + "_alignment.json"
     with open(path, "w", encoding="utf-8") as handle:
         json.dump({"text_model": GPT_TRANSCRIPTION_MODEL, "timing": "estimated-mlx-large-v3-silence",
@@ -475,6 +494,20 @@ def _output_base(output_dir: str, video_name: str) -> str:
     os.makedirs(output_dir, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     return os.path.join(output_dir, f"{video_name}_{timestamp}_{uuid4().hex[:12]}")
+
+
+def _write_pair(base: str, source: list[dict], cues: list[dict]) -> None:
+    """Roll back only files created by this export if either write fails."""
+    paths = (base + "_transcript_source.srt", base + "_subtitles.srt")
+    with ExitStack() as rollback:
+        for path, segments in zip(paths, (source, cues)):
+            with open(path, "x", encoding="utf-8") as output:
+                rollback.callback(os.unlink, path)
+                write_srt_contents(segments, output)
+        rollback.pop_all()
+    for path in paths:
+        print(f"SRT file generated at {path}")
+    emit_progress("completion", "complete", "Paired SRTs written", pct=100)
 
 
 def _write_srt(segments: list[dict], path: str, stage: str, label: str) -> None:

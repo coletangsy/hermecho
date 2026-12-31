@@ -60,6 +60,19 @@ class TestGptPipeline(unittest.TestCase):
         self.assertEqual(bundle["source_cues"][0]["source_words"], [])
         self.assertEqual(bundle["source_language"], "ko")
 
+    def test_paired_export_keeps_gpt_alignment_without_reports_or_checkpoints(self):
+        self.config.transcribe_only = False
+        self.config.paired_srt_only = True
+        with patch.object(pipeline, "align_transcript", wraps=pipeline.align_transcript) as align:
+            self.assertTrue(cli.process_video(self.config))
+        align.assert_called_once()
+        output = Path(self.config.output_dir)
+        source, = output.glob("*_transcript_source.srt")
+        translated, = output.glob("*_subtitles.srt")
+        self.assertEqual(set(output.rglob("*")), {self.video, self.audio, source, translated})
+        self.assertEqual(read_source_srt(source)[0]["text"], "안녕하세요.")
+        self.assertEqual(read_source_srt(translated), [{**read_source_srt(source)[0], "text": "你好。"}])
+
     def test_auto_stays_local_even_with_key_and_hints(self):
         self.config.transcription_backend = "auto"
         self.assertTrue(cli.process_video(self.config))

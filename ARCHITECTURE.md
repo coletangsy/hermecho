@@ -31,7 +31,7 @@ Transcribe → --transcribe-only → transcript SRT        │
 Group Source Words into sentences                      │
   └───────────────────────┬────────────────────────────┘
                           ↓
-           Translation Gate + Locked Terms
+           Translation Gate + Locked Terms → --paired-srt-only → source and translated SRTs
                           ↓
             Saved SRT and subtitle bundle
                           ↓  unless --srt-only
@@ -39,6 +39,8 @@ Group Source Words into sentences                      │
 ```
 
 The translation path pairs each translated cue with one source cue. The saved SRT keeps every source interval, including zero-duration cues. Only the render SRT clips intervals to the video or omits cues without a visible interval. The bundle records both the complete pairs and the reasons for omissions.
+
+`--paired-srt-only` keeps ASR comparison evidence lookup in the configured output directory and isolates checkpoints and backend work in a temporary directory. GPT alignment prints the weak-match count without saving a report. Both input paths validate the translated pairs before creating either file. They use only the video basename for output names directly under `--output_dir`. Exclusive creation protects existing files. A write failure removes files created by that export. The pipeline skips bundle generation, delivery reports and rendering. Each retry starts fresh.
 
 ## Code structure
 
