@@ -17,6 +17,7 @@
 
 ### Added
 
+- Add `--paired-srt-only` to export just the source and translated SRTs directly in the output directory for video or imported SRT input. Retries start fresh and may incur new API charges.
 - Support direct OpenAI subtitle translation with `--translation_model openai:<model>` and `OPENAI_API_KEY`. Existing model slugs continue to use OpenRouter.
 - Allow the local Whisper backend to load `large-v3.pt` from a configured directory, including an external drive.
 - Add opt-in Korean GPT-Transcribe with local MLX timing, explicit hints, separate text reuse and alignment warnings.

@@ -4,7 +4,7 @@ This module contains functions for generating, adjusting, and cleaning subtitles
 import math
 import unicodedata
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, TextIO, Tuple
 
 from .utils import has_contiguous_word_indices
 
@@ -584,11 +584,15 @@ def _srt_timestamp(seconds: float) -> str:
     return f"{sign}{hours:02}:{minutes:02}:{whole:02},{milliseconds:03}"
 
 
-def generate_srt(segments: List[Dict], output_path: str) -> None:
+def write_srt_contents(segments: List[Dict], output: TextIO) -> None:
     """Write every cue using its saved text and millisecond timing."""
+    for index, segment in enumerate(segments, 1):
+        start = _srt_timestamp(segment["start"])
+        end = _srt_timestamp(segment["end"])
+        output.write(f"{index}\n{start} --> {end}\n{segment['text']}\n\n")
+
+
+def generate_srt(segments: List[Dict], output_path: str) -> None:
     with open(output_path, "w", encoding="utf-8") as output:
-        for index, segment in enumerate(segments, 1):
-            start = _srt_timestamp(segment["start"])
-            end = _srt_timestamp(segment["end"])
-            output.write(f"{index}\n{start} --> {end}\n{segment['text']}\n\n")
+        write_srt_contents(segments, output)
     print(f"SRT file generated at {output_path}")

@@ -31,7 +31,7 @@ Use [README.md](../../../README.md) and each command's `--help` as the current s
 1. Show the resolved command before starting it. Preserve the exact command for retry or handoff.
 2. Start one process in a persistent execution session and monitor that session. Never launch a duplicate because output is temporarily quiet.
 3. Report meaningful stage transitions and keep the user updated during long stages. Avoid busy polling.
-4. On interruption or retry of a standard pipeline, run the same command. Let Hermecho reuse its matching transcription and Translation-Gate-approved chunk checkpoints.
+4. For `--paired-srt-only`, explain that retries start fresh and can repeat paid uploads and translation calls. For other standard pipeline retries, run the same command. Let Hermecho reuse its matching transcription and Translation-Gate-approved chunk checkpoints.
 5. Treat Comparison Runs as non-resumable. Preserve a failed run's non-empty output for diagnosis. If the task authorizes another full comparison, use a new empty `--output-dir`; otherwise report the required rerun rather than repeating the full workload automatically.
 6. Do not add `--force` unless the user explicitly requests a full recomputation or evidence shows checkpoint reuse itself is the problem. Explain the lost work before using it.
 7. On failure, record the exit status, last completed stage, exact error, checkpoint path when applicable, and artifacts already written. Diagnose that stage before retrying; do not restart blindly.
@@ -41,9 +41,10 @@ Use [README.md](../../../README.md) and each command's `--help` as the current s
 Compare the output inventory from before and after the run; do not select an artifact only because it is the newest unrelated file. Treat a nonzero exit as failure. On success, verify the expected artifacts and gate results below.
 
 - Transcribe-only: require a non-empty `*_transcript.srt`.
+- Paired SRT-only: require exactly two new non-empty files directly in the requested output directory, `*_transcript_source.srt` and `*_subtitles.srt` with a shared prefix and matching cue times. Check recursively for unexpected files, including hidden files. No reports, video or persistent checkpoints are expected.
 - SRT-only: require a non-empty `*_subtitles.srt` and matching `*_delivery_gate.txt`.
 - Full pipeline: require those translated artifacts plus a non-empty `*_translated.mp4` that `ffprobe` can read.
-- Translated runs: read the Delivery Gate report. Treat Structural Defects or a blocked Translation Gate as failure; report Warnings and unresolved Repair Limits even when Best-effort Delivery produced files.
+- Translated runs with a Delivery Gate report: read it. Treat Structural Defects or a blocked Translation Gate as failure; report Warnings and unresolved Repair Limits even when Best-effort Delivery produced files.
 - Confirm the expected `.hermecho-checkpoint.json` exists when the run created reusable progress.
 
 ## Verify a Comparison Run

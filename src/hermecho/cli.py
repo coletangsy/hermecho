@@ -16,8 +16,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Transcribe a video with local Whisper, OpenRouter ASR or GPT-Transcribe, translate through OpenRouter or OpenAI, "
-            "then burn subtitles. Omit --transcribe-only for the full "
-            "translate + burn pipeline."
+            "then burn subtitles by default."
         ),
     )
     # Keep the CLI and Python API in sync. The CLI overrides fonts_dir below.
@@ -25,10 +24,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         field.name: field.default for field in fields(PipelineConfig) if field.default is not MISSING
     })
     parser.add_argument("video_filename", help="The filename of the video in the input directory.")
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
         "--transcribe-only",
         action="store_true",
         help="Stop after source-language subtitles: write SRT only, skip translation and burn-in.",
+    )
+    modes.add_argument(
+        "--paired-srt-only",
+        action="store_true",
+        help="Write only source and translated SRTs. Each run starts fresh and may incur new API charges.",
     )
     parser.add_argument(
         "--srt-only",
@@ -121,13 +126,14 @@ def config_from_args(args: argparse.Namespace) -> PipelineConfig:
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
     """CLI entrypoint."""
+    config = config_from_args(parse_args(argv))
     load_dotenv()
     if not is_ffmpeg_installed():
         print("Error: ffmpeg is not installed. Please install it to proceed.")
         print("On macOS, you can use Homebrew: brew install ffmpeg")
         raise SystemExit(1)
 
-    if not process_video(config_from_args(parse_args(argv))):
+    if not process_video(config):
         raise SystemExit(1)
 
 
